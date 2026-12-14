@@ -22,7 +22,8 @@ jobs:
       - run: cargo test --locked --no-fail-fast
 
   mac-app:
-    runs-on: macos-15
+    # 두 칩용을 함께 만든다. Apple 칩 러너는 자주 밀려서 인텔 러너에서 빌드한다.
+    runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
