@@ -3176,14 +3176,16 @@ mod sidebar_tests {
         assert_eq!(layout.navigation_width, defaults.navigation_width + 42.0);
         assert_eq!(layout.details_width, defaults.details_width + 28.0);
         assert_eq!(layout.composer_height, defaults.composer_height + 64.0);
-        for pos in [egui::pos2(24.0, 21.0), egui::pos2(WIDTH - 185.0, 21.0)] {
+        // macOS는 왼쪽에 신호등 버튼 자리가 있고 오른쪽에 창 버튼이 없다.
+        let (left, right) = if ocm::platform::NATIVE_TITLE { (68.0, 134.0) } else { (0.0, 0.0) };
+        for pos in [egui::pos2(24.0 + left, 21.0), egui::pos2(WIDTH - 185.0 + right, 21.0)] {
             draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
             draw(&mut app, vec![button(pos, true)]);
             draw(&mut app, vec![button(pos, false)]);
         }
         let folded = location.read().unwrap().layout;
         assert!(!folded.navigation_open && !folded.details_open);
-        let settings = egui::pos2(WIDTH - 151.0, 21.0);
+        let settings = egui::pos2(WIDTH - 151.0 + right, 21.0);
         draw(&mut app, vec![egui::Event::PointerMoved(settings)]);
         draw(&mut app, vec![button(settings, true)]);
         draw(&mut app, vec![button(settings, false)]);
