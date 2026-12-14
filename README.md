@@ -55,8 +55,10 @@ To sign in to Claude, open **Settings → Connection settings → Sign in to Cla
 
 - **They take turns.** Only one AI works at a time, so they never edit the same file at once. Each turn ends with a letter to the other AI, and a shared board file keeps the goal, owners and finished work.
 - **Each AI keeps one conversation.** OCM does not create a session or a sub-agent per model. When the task type changes, OCM resumes the same conversation with the model you picked for that type.
+- **Long conversations are moved.** When a conversation passes about 150,000 tokens, or 90,000 when the cache cannot be reused (a different model, or an hour of rest), OCM starts a new one. It hands over the goal, the board and the latest letters.
 - **Images and website copy are the exception.** Each of those tasks runs in a new conversation, and only the result comes back.
 - **In a normal chat, Claude leads.** It can hand up to four tasks per request to Codex. Each handoff starts a new Codex session.
+- **Finished sessions are put away.** Codex sessions opened for one task are archived in Codex once the result is in the chat, so they leave the Codex app's list. They are not deleted. Claude keeps no record of one-task conversations. Deleting a chat in OCM for good also deletes its Codex sessions.
 - **The CLIs may do more on their own.** Claude Code can start its own sub-agents while it works. OCM's model table does not control those.
 
 A joint run stops when both AIs agree the work is done and your check command succeeds, or when it reaches the turn limit (20), the time limit for one turn (120 minutes) or your usage floor. It also stops when an AI needs your decision, when an error occurs or when a plan runs out. OCM does not resume by itself after a limit resets; send the next instruction to continue.
@@ -65,7 +67,7 @@ A joint run stops when both AIs agree the work is done and your check command su
 
 OCM is free, but everything the AIs do counts against your own Claude and ChatGPT plans. If you signed in to a CLI with an API key, you pay per token. Joint development uses more than asking one AI once, because:
 
-- every turn sends the conversation so far again, and it grows as the work goes on;
+- every step sends the conversation so far again. The CLIs reuse most of it from cache, which costs less but is not free, and OCM limits how long it can grow;
 - two AIs read the same files and check each other's work, and both must confirm the end;
 - planning, coding and review start on the **Best** quality, which uses the largest models;
 - changing models inside one conversation usually means the new model cannot reuse the cached part and has to read it again.

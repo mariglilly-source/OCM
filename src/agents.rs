@@ -454,6 +454,10 @@ struct Invocation<'a> {
     /// Claude에게 확인 없이 허용할 도구. 공동 개발의 완료 확인 명령에 쓴다.
     allow: &'a [String],
     limits: Option<&'a std::sync::Mutex<crate::usage::Limits>>,
+    /// 다시 이어 쓰지 않을 대화. Claude는 기록을 남기지 않는다.
+    once: bool,
+    /// 오래 이어지는 일. 대화가 이 크기를 넘으면 CLI가 앞부분을 요약하게 한다.
+    compact: Option<u64>,
 }
 
 /// 설정 파일의 인자에서 방에서 고른 값과 겹치는 옵션(값 포함)을 뺀다.
@@ -683,6 +687,12 @@ fn invoke(
         } else if let Some(id) = options.session_id {
             process.args(["--session-id", id]);
         }
+        if options.once {
+            process.arg("--no-session-persistence");
+        }
+        if let Some(size) = options.compact.filter(|_| std::env::var_os("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none()) {
+            process.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", size.to_string());
+        }
         if let Some(file) = options.instruction {
             process
                 .arg("--append-system-prompt-file")
@@ -739,6 +749,9 @@ fn invoke(
         }
         if let Some(effort) = &options.models.codex_effort {
             process.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
+        }
+        if let Some(size) = options.compact {
+            process.arg("-c").arg(format!("model_auto_compact_token_limit={size}"));
         }
         for path in options.images {
             // Clap accepts a comma-delimited list here. Files staged by OCM have
@@ -1208,6 +1221,16 @@ fn publish(
 }
 
 impl Job {
+    /// 일이 끝난 Codex 세션을 Codex에서 보관한다. 결과는 방에 남아 있고, 세션도 지우지 않는다.
+    fn put_away(&mut self, codex: &Agent, session: &str) {
+        if self.room.codex_archived.iter().any(|id| id == session) {
+            return;
+        }
+        // 보관에 실패해도 작업 결과에는 영향을 주지 않는다.
+        if codex_sessions(codex, &[session.to_owned()], "archive").is_empty() {
+            self.room.codex_archived.push(session.to_owned());
+        }
+    }
     fn add(&mut self, mut message: Message) -> String {
         message.run_id = Some(self.id.clone());
         // 방금 끝난 실행이 쓴 도구와 컨텍스트 양을 그 AI의 글에 붙인다.
@@ -1330,6 +1353,8 @@ impl Job {
                     models: &models,
                     allow: &[],
                     limits: None,
+                    once: false,
+                    compact: None,
                 },
                 &self.tx,
             );
@@ -1487,6 +1512,8 @@ impl Job {
                     models: &models,
                     allow: &[],
                     limits: None,
+                    once: false,
+                    compact: None,
                 },
                 &self.tx,
             );
@@ -1599,6 +1626,8 @@ impl Job {
                     models: &models,
                     allow: &[],
                     limits: None,
+                    once: false,
+                    compact: None,
                 },
                 &self.tx,
             );
@@ -1649,6 +1678,9 @@ impl Job {
                         None
                     },
                 )?;
+                if let Some(session) = codex_session.as_deref().filter(|_| worker.id == "codex") {
+                    self.put_away(&worker, session);
+                }
             }
             let _ = fs::remove_dir(&output);
             let files: Vec<_> = self
@@ -1856,6 +1888,8 @@ mod tests {
                 models: &models,
                 allow: &[],
                 limits: None,
+                once: false,
+                compact: None,
             },
             &tx,
         )

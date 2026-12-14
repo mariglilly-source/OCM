@@ -995,6 +995,8 @@ impl Desktop {
         let ids: Vec<String> = room
             .codex_sessions
             .iter()
+            // 일이 끝나 이미 보관한 것은 방을 지우거나 되살려도 그대로 둔다.
+            .filter(|session| action == "delete" || !room.codex_archived.contains(session))
             .filter(|session| {
                 !self.state.rooms.iter().any(|other| {
                     other.id != id && other.codex_sessions.contains(session)

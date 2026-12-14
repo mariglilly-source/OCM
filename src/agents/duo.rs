@@ -42,6 +42,10 @@ fn label(agent: &str) -> &'static str {
     if agent == "codex" { "Codex" } else { "Claude" }
 }
 
+fn label_of(from: &str) -> &'static str {
+    if from == "user" { tr("사용자", "User") } else { label(from) }
+}
+
 fn peer(agent: &str) -> &'static str {
     if agent == "codex" { "claude" } else { "codex" }
 }
@@ -49,6 +53,43 @@ fn peer(agent: &str) -> &'static str {
 /// 새 대화에서 한 번만 처리하고 끝내는 작업. 긴 대화를 값싼 모델에 다시 읽히지 않는다.
 fn one_shot(kind: &str) -> bool {
     matches!(kind, "image" | "copy")
+}
+
+/// 저장된 값을 다시 쓸 수 있는 대화도 이보다 길면 새 대화로 옮긴다. (토큰)
+/// 도구를 한 번 쓸 때마다 대화 전체를 다시 보내므로, 길수록 모든 걸음이 비싸진다.
+const LONG: u64 = 150_000;
+/// 모델이 바뀌었거나 오래 쉬어 처음부터 다시 읽어야 하는 대화는 이보다 길면 옮긴다.
+/// 도구 설명과 지침만으로도 새 대화가 4~5만 토큰에서 시작하므로, 그보다 넉넉히 커야 이득이 있다.
+const LONG_UNCACHED: u64 = 90_000;
+/// 한 차례 안에서 대화가 이 크기를 넘으면 CLI가 앞부분을 요약한다.
+const COMPACT: u64 = 200_000;
+/// 두 회사 모두 저장된 대화를 길어야 한 시간쯤 지니고 있다.
+const CACHE_MINUTES: i64 = 55;
+
+/// 이 AI가 바로 앞에 쓴 모델과 때를 보아, 저장된 대화를 다시 쓸 수 있는지 가늠한다.
+fn cached(room: &store::Room, agent: &str, model: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let last = room.messages.iter().rev().find(|message| {
+        message.from == agent
+            && match message.work.as_deref() {
+                // 그림과 문구는 따로 연 대화에서 했다.
+                Some(work) => !["image", "copy"].iter().any(|kind| work.split(" · ").next() == Some(task_name(kind))),
+                None => agent == "claude",
+            }
+    });
+    let Some(last) = last else { return false };
+    let same = match last.work.as_deref() {
+        Some(work) => {
+            let mut used = work.split(" · ").skip(1);
+            match model {
+                Some(model) => used.any(|word| word == model),
+                None => used.all(|word| EFFORTS.contains(&word)),
+            }
+        }
+        None => room.models.claude_model.as_deref() == model,
+    };
+    same && chrono::DateTime::parse_from_rfc3339(&last.time)
+        .is_ok_and(|time| now.signed_duration_since(time).num_minutes() < CACHE_MINUTES)
 }
 
 /// 답에서 본문과 다음 차례를 나눈다. 형식이 틀리면 상대에게 이어서 넘긴다.
@@ -296,6 +337,8 @@ impl Job {
 - 상대의 말을 그대로 믿지 말고 파일을 열어 확인하세요. 틀렸거나 더 나은 방법이 있으면 근거를 들어 반대하세요. 칭찬과 인사는 생략합니다.
 - 각자 잘하는 일을 맡으세요. 상대가 맡은 파일은 작업판에서 넘겨받은 뒤에 고칩니다.
 - 작업판은 {board:?}입니다. 시작할 때 읽고, 끝날 때 할 일, 담당, 끝난 일을 고치세요.
+- 대화가 길어지면 사용량을 아끼려고 새 대화로 옮깁니다. 나중에 알아야 할 결정, 이유, 중요한 파일 위치는 작업판에 짧게 남기세요.
+- 큰 파일과 긴 출력은 필요한 부분만 읽으세요.
 - Git 커밋과 푸시, 폴더 삭제, 외부 전송은 하지 않습니다. 필요하면 ask로 사용자에게 물으세요.
 - {finish}
 - {tools}
@@ -318,6 +361,8 @@ How you work
 - Do not take your partner's word for it; open the files and check. If something is wrong or there is a better way, disagree and give your reasons. Skip praise and greetings.
 - Each of you takes the work you are good at. Edit files your partner has taken only after they are handed over on the board.
 - The board is {board:?}. Read it when you start, and update the to-do list, owners and finished work when you end.
+- Long conversations are moved to a new one to save usage. Keep decisions, their reasons and important file locations on the board, briefly.
+- Read only the parts you need of large files and long output.
 - Do not commit or push with Git, delete folders or send anything outside. If that is needed, ask the user with ask.
 - {finish}
 - {tools}
@@ -340,6 +385,56 @@ Always end the letter with this block.
     fn system(&mut self, text: impl Into<String>) {
         self.add(Message::new("system", text));
         let _ = self.tx.send(Event::Stored(Box::new(self.room.clone())));
+    }
+
+    /// 이어 쓰면 비싼 대화이면 접어 두고 참을 돌려준다. 다음 차례는 새 대화에서 시작한다.
+    fn renew(&mut self, now: &str, model: Option<&str>) -> bool {
+        let (known, used) = if now == "codex" {
+            let known = self.room.codex_main.clone();
+            let used = known.as_deref().and_then(usage::codex_context);
+            (known, used)
+        } else {
+            (self.room.session_id.clone(), self.room.context.get("claude").copied())
+        };
+        let (Some(old), Some([used, _])) = (known, used) else {
+            return false;
+        };
+        let warm = cached(&self.room, now, model, chrono::Utc::now());
+        if used <= if warm { LONG } else { LONG_UNCACHED } {
+            return false;
+        }
+        self.room.context.remove(now);
+        if now == "codex" {
+            self.room.codex_main = None;
+            let codex = self.agents.iter().find(|agent| agent.id == "codex").cloned();
+            // OCM이 만든 대화만 정리한다.
+            if let Some(codex) = codex.filter(|_| self.room.codex_sessions.contains(&old)) {
+                self.put_away(&codex, &old);
+            }
+        } else {
+            self.room.session_id = None;
+        }
+        self.system(trf!(
+            "사용량을 아끼려고 {}의 대화({}천 토큰)를 접고 새 대화로 이어 갑니다. 작업판과 최근 편지를 넘겨줍니다.", "To save usage, {}'s conversation ({}k tokens) was set aside and continues in a new one with the board and recent letters.",
+            self.room.name(now),
+            used / 1000
+        ));
+        true
+    }
+
+    /// 새 대화에 넘겨줄 최근 글. 지금 전할 편지(`letter`)는 따로 가므로 뺀다.
+    fn recent(&self, letter: bool) -> String {
+        let start = self.room.context_start.min(self.room.messages.len());
+        let mut list: Vec<_> = self.room.messages[start..]
+            .iter()
+            .filter(|message| message.id != self.user_id && message.from != "system" && !message.is_tool())
+            .rev()
+            .skip(usize::from(letter))
+            .take(6)
+            .map(|message| format!("[{}] {}", label_of(&message.from), shorten(&message.text, 3000)))
+            .collect();
+        list.reverse();
+        list.join("\n\n")
     }
 
     pub(super) fn run_duo(&mut self) -> Result<()> {
@@ -397,7 +492,12 @@ Always end the letter with this block.
                 return Ok(());
             }
             let single = one_shot(&kind);
+            let rule = task_rule(&self.tasks, &kind);
             let mut prompt = String::new();
+            let renewed = !single && self.renew(now, rule.model(now).model.as_deref());
+            if renewed {
+                briefed.retain(|agent| *agent != now);
+            }
             if !single && !briefed.contains(&now) {
                 prompt.push_str(&trf!(
                     "{}\n\n사용자의 요청\n{goal}\n\n", "{}\n\nThe user's request\n{goal}\n\n",
@@ -409,6 +509,13 @@ Always end the letter with this block.
                     &self.room.session_id
                 };
                 let earlier = earlier.as_ref().filter(|_| known.is_none());
+                if renewed {
+                    prompt.push_str(&trf!(
+                        "앞의 대화는 접어 두었습니다. 작업판을 먼저 읽고, 아래 최근 글에 이어서 일하세요.\n\n{}\n\n", "The earlier conversation was set aside. Read the board first, then carry on from the recent messages below.\n\n{}\n\n",
+                        self.recent(!letter.is_empty())
+                    ));
+                }
+                let earlier = earlier.filter(|_| !renewed);
                 for text in earlier.into_iter().chain(&material) {
                     prompt.push_str(&trf!("참고 자료\n{}\n\n", "Reference material\n{}\n\n", shorten(text, 50_000)));
                 }
@@ -432,7 +539,6 @@ Always end the letter with this block.
                 message.to = Some(now.into());
                 self.add(message);
             }
-            let rule = task_rule(&self.tasks, &kind);
             let output = output_dir(&self.room)?;
             if single {
                 prompt.push_str(&trf!(
@@ -505,13 +611,26 @@ Always end the letter with this block.
                 .collect::<Vec<_>>()
                 .join(" · "),
             );
+            // 따로 연 대화의 크기를 이어 쓰는 대화의 것으로 적지 않는다.
+            let size = self.room.context.get(now).copied().filter(|_| single);
             let id = self.add(message);
+            if single {
+                match size {
+                    Some(size) => self.room.context.insert(now.into(), size),
+                    None => self.room.context.remove(now),
+                };
+            }
             publish(
                 &mut self.room,
                 &output,
                 &id,
                 session.as_deref().filter(|_| now == "codex" && single),
             )?;
+            if let Some(session) = session.as_deref().filter(|_| now == "codex" && single)
+                && let Some(codex) = self.agents.iter().find(|agent| agent.id == "codex").cloned()
+            {
+                self.put_away(&codex, session);
+            }
             let _ = fs::remove_dir(&output);
             letter = body;
             let made: Vec<String> = self
@@ -688,6 +807,8 @@ Always end the letter with this block.
                     models: &models,
                     allow: &allow,
                     limits: Some(limits),
+                    once: single,
+                    compact: Some(COMPACT),
                 },
                 &self.tx,
             );
@@ -750,6 +871,28 @@ mod tests {
             (next.to.as_str(), next.kind.as_str(), next.status.as_str()),
             ("claude", "code", "done")
         );
+    }
+
+    #[test]
+    fn conversation_counts_as_cached_only_with_the_same_model_and_soon_after() {
+        let mut room = store::Room::new("방".into(), std::env::temp_dir());
+        let now = chrono::Utc::now();
+        assert!(!cached(&room, "codex", Some("gpt-x"), now));
+        let mut message = Message::new("codex", "편지");
+        message.work = Some(format!("{} · gpt-x · high", task_name("code")));
+        room.messages.push(message);
+        let mut message = Message::new("codex", "그림");
+        message.work = Some(format!("{} · gpt-y · low", task_name("image")));
+        room.messages.push(message);
+        assert!(cached(&room, "codex", Some("gpt-x"), now));
+        assert!(!cached(&room, "codex", Some("gpt-y"), now));
+        assert!(!cached(&room, "codex", None, now));
+        assert!(!cached(&room, "codex", Some("gpt-x"), now + chrono::Duration::hours(2)));
+        // 일반 대화에서 쓴 모델과도 견준다.
+        room.models.claude_model = Some("claude-x".into());
+        room.messages.push(Message::new("claude", "답"));
+        assert!(cached(&room, "claude", Some("claude-x"), now));
+        assert!(!cached(&room, "claude", Some("claude-z"), now));
     }
 
     #[test]

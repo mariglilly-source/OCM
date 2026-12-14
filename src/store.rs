@@ -116,6 +116,8 @@ pub struct Room {
     pub space_url: Option<String>,
     /// 이 방에서 위임할 때 생긴 Codex 세션 ID. 방을 지우면 함께 보관·삭제한다.
     pub codex_sessions: Vec<String>,
+    /// 그중 일이 끝나 Codex에서 보관한 것. Codex 앱의 목록에는 보이지 않는다.
+    pub codex_archived: Vec<String>,
     /// 이 방에서 쓰는 모델·추론 수준. 비어 있으면 각 CLI의 기본값을 쓴다.
     pub models: ModelChoice,
     /// 공동 개발에서 계속 이어 쓰는 Codex 대화.
@@ -568,6 +570,7 @@ pub fn branch_shell(source: &Room, point: Option<&str>) -> Result<Room> {
     branch.id = id();
     // 원본의 Codex 세션은 원본 방이 관리한다. 포크를 지워도 원본 기록은 남는다.
     branch.codex_sessions.clear();
+    branch.codex_archived.clear();
     branch.title = trf!("{} · 포크", "{} · fork", shorten(&source.title, 74));
     branch.messages.truncate(end);
     branch.files.retain(|file| {
