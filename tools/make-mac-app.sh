@@ -37,7 +37,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>OCM</string>
   <key>CFBundleDisplayName</key><string>OCM</string>
-  <key>CFBundleIdentifier</key><string>io.github.mariglilly-source.ocm</string>
+  <key>CFBundleIdentifier</key><string>com.studiomueil.ocm</string>
   <key>CFBundleExecutable</key><string>OCM</string>
   <key>CFBundleIconFile</key><string>OCM</string>
   <key>CFBundlePackageType</key><string>APPL</string>
