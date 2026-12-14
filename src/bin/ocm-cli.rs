@@ -29,6 +29,7 @@ fn show(room: &Room, messages: impl Iterator<Item = Message>) {
 }
 
 fn main() {
+    ocm::platform::prepare();
     if let Err(error) = run() {
         eprintln!("{error}");
         std::process::exit(1);

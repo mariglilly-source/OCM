@@ -3,7 +3,7 @@ name = "ocm"
 version = "2.0.0"
 edition = "2024"
 rust-version = "1.90"
-description = "Open Collaboration Manager: Claude Code and Codex in one chat on Windows"
+description = "Open Collaboration Manager: Claude Code and Codex in one chat on Windows and macOS"
 license = "MIT"
 repository = "https://github.com/mariglilly-source/OCM"
 publish = false
@@ -22,9 +22,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 portable-pty = "0.9"
 vt100 = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 strip = true

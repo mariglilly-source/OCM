@@ -598,7 +598,7 @@ impl Desktop {
             }
         }
         ui.separator();
-        if ui.button(tr("파일 탐색기에서 보기", "Show in File Explorer")).clicked() {
+        if ui.button(ocm::platform::show_in_folder()).clicked() {
             ui.close();
             if let Err(error) = media::reveal(path) {
                 self.error(error);

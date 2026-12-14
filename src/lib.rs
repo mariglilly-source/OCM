@@ -4,6 +4,7 @@ pub mod context;
 pub mod media;
 pub mod navigation;
 pub mod pack;
+pub mod platform;
 pub mod preview;
 pub mod lang;
 pub mod setup;
@@ -12,36 +13,17 @@ pub mod theme;
 pub mod usage;
 pub mod zipread;
 
-use std::{ffi::OsStr, io, path::Path, process::Command};
+use std::{ffi::OsStr, io, path::Path};
 
 pub use lang::tr;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub fn open_native(target: impl AsRef<OsStr>) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    let target: Vec<u16> = target.as_ref().encode_wide().chain([0]).collect();
-    let rc = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if rc as isize <= 32 {
-        return Err(trf!("Windows에서 대상 열기 실패 ({})", "Windows could not open the target ({})", rc as isize).into());
-    }
-    Ok(())
+    platform::open(target.as_ref())
 }
 
-pub fn quiet(command: &mut Command) -> &mut Command {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x0800_0000)
-}
+pub use platform::quiet;
 
 pub fn desktop_root() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("OCM_ROOT") {
@@ -56,7 +38,7 @@ pub fn desktop_root() -> std::path::PathBuf {
     if parent.join(".cargo-lock").exists() {
         Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
     } else {
-        parent
+        platform::data_root(&parent)
     }
 }
 

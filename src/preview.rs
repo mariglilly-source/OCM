@@ -58,7 +58,7 @@ pub fn is_audio(path: &Path) -> bool {
 pub fn tool(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(format!("{name}.exe")))
+        .map(|folder| folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
         .find(|path| path.is_file())
 }
 
@@ -152,46 +152,14 @@ fn stamp(path: &Path) -> String {
     format!("{hash:016x}")
 }
 
-const PDF_SCRIPT: &str = r#"param([string]$Pdf, [string]$Out, [int]$Max)
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-$null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
-$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
-$methods = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 }
-$asOperation = $methods | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
-$asAction = $methods | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' } | Select-Object -First 1
-function Wait-Operation($operation, $type) { $task = $asOperation.MakeGenericMethod($type).Invoke($null, @($operation)); $task.Wait(); $task.Result }
-$file = Wait-Operation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Pdf)) ([Windows.Storage.StorageFile])
-$doc = Wait-Operation ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
-$count = [Math]::Min($doc.PageCount, $Max)
-for ($i = 0; $i -lt $count; $i++) {
-    $page = $doc.GetPage($i)
-    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-    $options = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-    $options.DestinationWidth = 1100
-    $asAction.Invoke($null, @($page.RenderToStreamAsync($stream, $options))).Wait()
-    $target = [IO.File]::Create((Join-Path $Out "p$i.png"))
-    [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream.GetInputStreamAt(0)).CopyTo($target)
-    $target.Close()
-    $page.Dispose()
-}
-Set-Content -Path (Join-Path $Out 'pages.txt') -Value "$count $($doc.PageCount)" -Encoding ascii
-"#;
-
-/// Windows에 들어 있는 PDF 기능으로 쪽마다 PNG를 만든다. 결과는 `cache` 아래에 남겨 다음에 다시 쓴다.
+/// 운영체제에 들어 있는 PDF 기능으로 쪽마다 PNG를 만든다. 결과는 `cache` 아래에 남겨 다음에 다시 쓴다.
 fn pdf(path: &Path, cache: &Path) -> Result<Doc> {
     let folder = cache.join(format!("pdf-{}", stamp(path)));
     let done = folder.join("pages.txt");
     if !done.is_file() {
         fs::create_dir_all(&folder)?;
-        let script = cache.join("pdf-pages.ps1");
-        fs::write(&script, PDF_SCRIPT)?;
-        let windows = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), PathBuf::from);
-        let mut command = Command::new(windows.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        let mut command = crate::platform::pdf(&cache.join(crate::platform::PDF_FILE))?;
         command
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script)
             .arg(path)
             .arg(&folder)
             .arg(MAX_PAGES.to_string());
@@ -268,6 +236,44 @@ fn media_info(path: &Path) -> Result<MediaInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 운영체제의 PDF 기능으로 실제로 그려 본다.
+    #[test]
+    fn pdf_pages_are_drawn() {
+        let folder = std::env::temp_dir().join(format!("ocm-pdf-{}", crate::store::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut file = String::from("%PDF-1.4\n");
+        let mut places = Vec::new();
+        let draw = "1 0 0 rg 0 0 100 200 re f";
+        for body in [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".into(),
+            format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()),
+        ] {
+            places.push(file.len());
+            file.push_str(&format!("{} 0 obj\n{body}\nendobj\n", places.len()));
+        }
+        let table = file.len();
+        file.push_str("xref\n0 6\n0000000000 65535 f \n");
+        for place in places {
+            file.push_str(&format!("{place:010} 00000 n \n"));
+        }
+        file.push_str(&format!("trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"));
+        let path = folder.join("두 쪽.pdf");
+        fs::write(&path, file).unwrap();
+        let Doc::Pages(pages, total) = load(&path, &folder.join("cache")).unwrap() else {
+            panic!("쪽 그림이 아닙니다");
+        };
+        assert_eq!((pages.len(), total), (2, 2));
+        let (wide, tall) = pages[0].dimensions();
+        assert!(wide >= 1000 && wide == tall, "{wide}x{tall}");
+        let left = pages[0].get_pixel(wide / 4, tall / 2).0;
+        let right = pages[0].get_pixel(wide * 3 / 4, tall / 2).0;
+        assert!(left[0] > 200 && left[1] < 80 && right[1] > 200, "{left:?} {right:?}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn slide_and_document_text_is_read_by_paragraph() {

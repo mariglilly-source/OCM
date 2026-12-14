@@ -446,7 +446,7 @@ impl Desktop {
                     self.error(error);
                 }
             }
-            if icon_button(ui, p, Icon::Folder, tr("탐색기에서 보기", "Show in File Explorer"), [30.0, 30.0], false).clicked() {
+            if icon_button(ui, p, Icon::Folder, ocm::platform::show_in_folder(), [30.0, 30.0], false).clicked() {
                 if let Err(error) = media::reveal(&path) {
                     self.error(error);
                 }

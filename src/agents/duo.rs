@@ -172,10 +172,8 @@ fn snapshot(cwd: &Path, name: &str, note: &str) -> Result<String> {
 
 /// 완료 확인 명령을 실행한다. (성공 여부, 출력 끝부분)
 fn check(cwd: &Path, line: &str, stop: &AtomicBool) -> Result<(bool, String)> {
-    use std::os::windows::process::CommandExt;
-    let mut command = Command::new("cmd.exe");
+    let mut command = platform::shell(line);
     command
-        .raw_arg(format!("/D /S /C \"chcp 65001>nul & {line}\""))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -807,7 +805,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let cwd = std::env::temp_dir();
         assert!(check(&cwd, "echo ok", &stop).unwrap().0);
-        let (ok, log) = check(&cwd, "echo \"bad\" & exit /b 3", &stop).unwrap();
+        let (ok, log) = check(&cwd, if cfg!(windows) { "echo \"bad\" & exit /b 3" } else { "echo '\"bad\"'; exit 3" }, &stop).unwrap();
         assert!(!ok && log.contains("bad"));
     }
 }

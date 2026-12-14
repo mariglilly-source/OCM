@@ -3,10 +3,9 @@ use crate::{Result, open_native, quiet, store::Output, usable_path};
 use image::{DynamicImage, ImageReader, RgbaImage};
 use regex::Regex;
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{self, File},
     io::{Cursor, Read},
-    os::windows::process::CommandExt,
     path::{Component, Path, PathBuf, Prefix},
     process::{Command, Stdio},
     sync::LazyLock,
@@ -217,40 +216,21 @@ pub fn vision_jpeg(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn base64(bytes: &[u8]) -> Result<String> {
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_STRING_BASE64, CRYPT_STRING_NOCRLF, CryptBinaryToStringA,
-    };
-    let size = u32::try_from(bytes.len())?;
-    let flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
-    let mut capacity = 0;
-    if unsafe {
-        CryptBinaryToStringA(
-            bytes.as_ptr(),
-            size,
-            flags,
-            std::ptr::null_mut(),
-            &mut capacity,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error().into());
+pub fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let at = |index: usize| *part.get(index).unwrap_or(&0) as usize;
+        let whole = at(0) << 16 | at(1) << 8 | at(2);
+        for index in 0..4 {
+            output.push(if index <= part.len() {
+                LETTERS[whole >> (18 - 6 * index) & 63] as char
+            } else {
+                '='
+            });
+        }
     }
-    let mut output = vec![0; capacity as usize];
-    if unsafe {
-        CryptBinaryToStringA(
-            bytes.as_ptr(),
-            size,
-            flags,
-            output.as_mut_ptr(),
-            &mut capacity,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    output.truncate(capacity as usize);
-    Ok(String::from_utf8(output)?)
+    output
 }
 
 pub fn web_url(value: &str) -> Option<Url> {
@@ -349,16 +329,7 @@ pub fn reveal(path: &Path) -> Result<()> {
     if path.is_dir() {
         return open_native(path);
     }
-    let mut argument = OsString::from("/select,\"");
-    argument.push(&path);
-    argument.push("\"");
-    let windows = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "C:\\Windows".into());
-    Command::new(windows.join("explorer.exe"))
-        .raw_arg(argument)
-        .spawn()?;
-    Ok(())
+    crate::platform::reveal(&path)
 }
 
 fn local_path(cwd: &Path, value: &str, markdown: bool) -> Option<PathBuf> {
@@ -404,6 +375,10 @@ fn local_path(cwd: &Path, value: &str, markdown: bool) -> Option<PathBuf> {
             Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..)) => {
                 Some(path.to_path_buf())
             }
+            // `/`로 시작하는 말은 명령이나 웹 경로일 때가 많아 실제로 있는 것만 잇는다.
+            Some(Component::RootDir) if cfg!(unix) => usable_path(path)
+                .or_else(|_| usable_path(&cwd.join(value.trim_start_matches('/'))))
+                .ok(),
             _ => None,
         };
     }
@@ -429,14 +404,19 @@ pub struct Content {
 }
 
 static LINKS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    let mut pattern = String::from(concat!(
         r#"(?P<fence>(?ms:^[ \t]*```[^\n]*\n.*?^[ \t]*```[^\n]*))"#,
         r#"|(?P<image>!)?\[(?P<caption>[^\]\n]*)\]\(\s*(?:<(?P<angle>[^>\n]+)>|(?P<destination>(?:[^()\n]|\([^()\n]*\))+))\)"#,
         r#"|`(?P<code>[^`\n]+)`|"(?P<quoted>[^"\n]+)""#,
         r#"|(?P<url>(?:https?://|file:///)[^\s<>"`]+)"#,
         r#"|(?P<drive>[A-Za-z]:[\\/][^\s<>"`|]+)"#,
         r#"|(?P<relative>(?:[\p{L}\p{N}._-]+[\\/])+[\p{L}\p{N}._-]+|[\p{L}\p{N}_-][\p{L}\p{N}._-]*\.[a-zA-Z0-9]{1,8})"#,
-    )).expect("채팅 링크 문법")
+    ));
+    if cfg!(unix) {
+        // `/Users/이름/파일`처럼 `/`로 시작하는 경로.
+        pattern = pattern.replace("(?P<drive>", r#"(?P<drive>/[^\s<>"`|/]+/[^\s<>"`|]+|"#);
+    }
+    Regex::new(&pattern).expect("채팅 링크 문법")
 });
 
 pub fn content(cwd: &Path, text: &str) -> Content {
@@ -570,12 +550,7 @@ fn unquoted_drive_path<'a>(text: &'a str, first: regex::Match<'a>) -> &'a str {
 pub fn preview(target: &Target, kind: Kind) -> Result<RgbaImage> {
     let bytes = match target {
         Target::Local(path) if kind == Kind::Video => {
-            let ffmpeg = std::env::var_os("PATH")
-                .into_iter()
-                .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join("ffmpeg.exe"))
-                .find(|path| path.is_file())
+            let ffmpeg = crate::preview::tool("ffmpeg")
                 .ok_or(tr("FFmpeg을 찾을 수 없습니다.", "FFmpeg not found."))?;
             let path = usable_path(path)?;
             let mut command = Command::new(ffmpeg);
@@ -612,10 +587,7 @@ pub fn preview(target: &Target, kind: Kind) -> Result<RgbaImage> {
             return Ok(shrink(decode(std::io::BufReader::new(file))?, 1100, 760).into_rgba8());
         }
         Target::Web(url) => {
-            let windows = std::env::var_os("WINDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| "C:\\Windows".into());
-            let mut command = Command::new(windows.join("System32/curl.exe"));
+            let mut command = Command::new(crate::platform::curl());
             command.args([
                 "-q",
                 "--silent",
@@ -675,7 +647,8 @@ mod tests {
     fn korean_particle_after_existing_path_is_not_part_of_the_link() {
         let dir = std::env::temp_dir().join(format!("ocm-link-{}", crate::store::id()));
         fs::create_dir_all(&dir).unwrap();
-        let text = format!("파일을 모두 {}으로 옮겼고 {}\\없는폴더로 갑니다", dir.display(), dir.display());
+        let dir = usable_path(&dir).unwrap();
+        let text = format!("파일을 모두 {}으로 옮겼고 {}로 갑니다", dir.display(), dir.join("없는폴더").display());
         let parsed = content(&dir, &text);
         fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(&parsed.links[0].target, Target::Local(path) if path == &dir), "조사를 떼어 낸 실제 폴더");
@@ -712,7 +685,7 @@ mod tests {
         let folder = cwd.join("assets");
         let parsed = content(
             cwd,
-            &format!("경로 {}\\screenshot.png 입니다.", folder.display()),
+            &format!("경로 {} 입니다.", folder.join("screenshot.png").display()),
         );
         assert_eq!(parsed.links.len(), 1);
         assert_eq!(
@@ -740,7 +713,9 @@ mod tests {
         let path = saved[0].open_path().unwrap();
         let bytes = vision_jpeg(&path).unwrap();
         assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 24);
-        assert_eq!(base64(b"ocm").unwrap(), "b2Nt");
+        assert_eq!(base64(b"ocm"), "b2Nt");
+        assert_eq!(base64(b"ocm1"), "b2NtMQ==");
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
         assert_eq!(saved[0].message_id, message);
         discard_staged(&saved);
         assert!(!path.exists());

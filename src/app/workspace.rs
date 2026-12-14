@@ -357,8 +357,13 @@ impl Desktop {
             .frame(Frame::new().fill(p.surface))
             .show(ctx, |ui| {
                 // 둥근 모퉁이에 버튼이 닿지 않게 양옆을 조금 비운다.
-                let bar = ui.available_rect_before_wrap().shrink2(egui::vec2(8.0, 0.0));
-                let width = if room.is_some() { 316.0 } else { 208.0 };
+                let mut bar = ui.available_rect_before_wrap().shrink2(egui::vec2(8.0, 0.0));
+                let native = ocm::platform::NATIVE_TITLE;
+                if native && !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
+                    // 신호등 버튼 자리.
+                    bar.min.x += 68.0;
+                }
+                let width = if room.is_some() { 316.0 } else { 208.0 } - if native { 134.0 } else { 0.0 };
                 let commands = Rect::from_min_max(
                     bar.right_top() - egui::vec2(width, 0.0),
                     bar.right_bottom(),
@@ -429,24 +434,26 @@ impl Desktop {
                         .layout(Layout::right_to_left(Align::Center)),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        if icon_button(ui, p, Icon::Close, tr("창 닫기", "Close window"), [42.0, 36.0], false).clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        if !native {
+                            if icon_button(ui, p, Icon::Close, tr("창 닫기", "Close window"), [42.0, 36.0], false).clicked()
+                            {
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            let (icon, hint) = if maximized {
+                                (Icon::Restore, tr("창 크기 복원", "Restore window"))
+                            } else {
+                                (Icon::Maximize, tr("창 최대화", "Maximize"))
+                            };
+                            if icon_button(ui, p, icon, hint, [42.0, 36.0], false).clicked() {
+                                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                            }
+                            if icon_button(ui, p, Icon::Minimize, tr("창 최소화", "Minimize"), [42.0, 36.0], false)
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            }
+                            ui.add_space(8.0);
                         }
-                        let (icon, hint) = if maximized {
-                            (Icon::Restore, tr("창 크기 복원", "Restore window"))
-                        } else {
-                            (Icon::Maximize, tr("창 최대화", "Maximize"))
-                        };
-                        if icon_button(ui, p, icon, hint, [42.0, 36.0], false).clicked() {
-                            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                        }
-                        if icon_button(ui, p, Icon::Minimize, tr("창 최소화", "Minimize"), [42.0, 36.0], false)
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                        }
-                        ui.add_space(8.0);
                         let more = icon_button(ui, p, Icon::Settings, tr("설정", "Settings"), [34.0, 30.0], false);
                         #[cfg(debug_assertions)]
                         if std::env::var("OCM_SHOW").is_ok_and(|view| view == "settings") {

@@ -6,7 +6,7 @@ pub(super) fn paste_released(ctx: &Context) -> bool {
         input.events.iter().any(|event| {
             matches!(event,
                 egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. }
-                if modifiers.ctrl && !modifiers.alt && !modifiers.shift
+                if modifiers.command && !modifiers.alt && !modifiers.shift
             )
         })
     })
@@ -335,7 +335,7 @@ impl Desktop {
                         self.open_link(link, output);
                     }
                     if let Target::Local(path) = &link.target {
-                        if icon_button(ui, p, Icon::Folder, tr("탐색기에서 보기", "Show in File Explorer"), [30.0, 30.0], false)
+                        if icon_button(ui, p, Icon::Folder, ocm::platform::show_in_folder(), [30.0, 30.0], false)
                             .clicked()
                         {
                             let result = match output {

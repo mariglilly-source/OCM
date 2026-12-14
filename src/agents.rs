@@ -1,4 +1,4 @@
-use crate::{tr, trf};
+use crate::{platform, tr, trf};
 use crate::{
     Result,
     context::{Compiled, home},
@@ -132,21 +132,12 @@ fn find_executable(root: &Path, name: &str) -> Option<PathBuf> {
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
         .collect();
-    folders.extend([home().join(".local/bin"), home().join("scoop/shims")]);
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        folders.push(PathBuf::from(appdata).join("npm"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
-        folders.extend([
-            local.join("Microsoft/WinGet/Links"),
-            local.join("Programs/OpenAI/Codex/bin"),
-        ]);
-    }
+    folders.push(home().join(".local/bin"));
+    folders.extend(platform::cli_folders());
     for folder in folders {
-        for suffix in [".exe", ".cmd", ".bat", ""] {
+        for suffix in platform::SUFFIXES {
             let path = folder.join(format!("{name}{suffix}"));
-            if path.is_file() {
+            if platform::runnable(&path) {
                 return Some(path);
             }
         }
@@ -156,8 +147,9 @@ fn find_executable(root: &Path, name: &str) -> Option<PathBuf> {
     } else {
         "x64"
     };
+    let (system, file) = platform::LOCAL_CLAUDE;
     let local = root.join(format!(
-        ".orchestra/cli/node_modules/@anthropic-ai/claude-code-win32-{arch}/claude.exe"
+        ".orchestra/cli/node_modules/@anthropic-ai/claude-code-{system}-{arch}/{file}"
     ));
     (name == "claude" && local.is_file()).then_some(local)
 }
@@ -273,9 +265,9 @@ fn installed(agent: &Agent) -> Option<(String, Vec<u64>)> {
 pub fn new_version(agent: &Agent) -> Option<NewVersion> {
     let package = package(agent)?;
     let (current, have) = installed(agent)?;
-    let mut npm = Command::new("cmd");
+    let mut npm = platform::npm();
     let (latest, newest) =
-        version_numbers(&output_text(npm.args(["/c", "npm", "view", package, "version"])).ok()?)?;
+        version_numbers(&output_text(npm.args(["view", package, "version"])).ok()?)?;
     (newest > have).then(|| NewVersion {
         id: agent.id.clone(),
         name: agent.name.clone(),
@@ -294,8 +286,8 @@ pub fn update(agent: &Agent) -> Result<String> {
         .and_then(Path::parent);
     let mut process = match (prefix, package(agent)) {
         (Some(prefix), Some(package)) if agent.id == "claude" => {
-            let mut npm = Command::new("cmd");
-            npm.args(["/c", "npm", "install", "--prefix"])
+            let mut npm = platform::npm();
+            npm.args(["install", "--prefix"])
                 .arg(prefix)
                 .arg(format!("{package}@latest"));
             npm
@@ -585,11 +577,7 @@ fn ask_user(
 }
 
 fn interrupt(child: &mut Child) {
-    let mut kill = Command::new("taskkill.exe");
-    let _ = quiet(kill.args(["/PID", &child.id().to_string(), "/T", "/F"]))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    platform::kill_tree(child);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -712,7 +700,7 @@ fn invoke(
         } else {
             let mut blocks = vec![json!({"type":"text","text":prompt})];
             for path in options.images {
-                let data = media::base64(&media::vision_jpeg(path)?)?;
+                let data = media::base64(&media::vision_jpeg(path)?);
                 blocks.push(json!({"type":"image","source":{
                     "type":"base64","media_type":"image/jpeg","data":data
                 }}));

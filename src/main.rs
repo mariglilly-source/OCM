@@ -3,40 +3,25 @@
 use ocm::tr;
 mod app;
 
-fn initial_size() -> [f32; 2] {
-    use windows_sys::Win32::{
-        Foundation::RECT,
-        UI::{
-            HiDpi::GetDpiForSystem,
-            WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW},
-        },
-    };
-    let mut area = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let mut size = [1350.0_f32, 860.0_f32];
-    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) } != 0
-    {
-        let scale = (unsafe { GetDpiForSystem() }.max(96)) as f32 / 96.0;
-        size[0] = size[0].min(((area.right - area.left) as f32 / scale - 28.0).max(790.0));
-        size[1] = size[1].min(((area.bottom - area.top) as f32 / scale - 50.0).max(520.0));
-    }
-    size
-}
-
 fn main() {
+    ocm::platform::prepare();
+    let window = eframe::egui::ViewportBuilder::default();
+    let window = if ocm::platform::NATIVE_TITLE {
+        // 신호등 버튼, 둥근 모퉁이, 그림자는 macOS가 그리고 제목줄 자리는 OCM이 쓴다.
+        window
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+    } else {
+        // 둥근 모퉁이 바깥이 비쳐 보이게 한다.
+        window.with_decorations(false).with_transparent(true)
+    };
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_decorations(false)
-            // 둥근 모퉁이 바깥이 비쳐 보이게 한다.
-            .with_transparent(true)
+        viewport: window
             .with_icon(ocm::brand::icon())
             // 화면을 찍어 확인할 때 쓰는 값: 창이 떠도 키보드 입력을 가져가지 않는다.
             .with_active(std::env::var_os("OCM_NO_FOCUS").is_none())
-            .with_inner_size(initial_size())
+            .with_inner_size(ocm::platform::window_size())
             .with_min_inner_size([790.0, 520.0]),
         ..Default::default()
     };

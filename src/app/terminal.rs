@@ -1,4 +1,4 @@
-//! 대화형 Claude Code를 실제 터미널(ConPTY)로 띄워 방 화면에 그대로 보여 준다. (시험판)
+//! 대화형 Claude Code를 실제 터미널(Windows는 ConPTY)로 띄워 방 화면에 그대로 보여 준다. (시험판)
 //!
 //! `-p` 없이 실행하므로 스킬·플러그인·훅·MCP·Code Mode가 평소 터미널과 똑같이 로드된다.
 
@@ -190,7 +190,8 @@ impl Term {
         let (events, alt_only) = ctx.input(|input| {
             (
                 input.events.clone(),
-                input.modifiers.alt && !input.modifiers.ctrl,
+                // macOS의 Option은 글자를 바꿔 치는 키라 그대로 받는다.
+                input.modifiers.alt && !input.modifiers.ctrl && !cfg!(target_os = "macos"),
             )
         });
         let app_cursor = self.parser.screen().application_cursor();
@@ -217,6 +218,8 @@ impl Term {
                         out.extend(text.as_bytes());
                     }
                 }
+                // macOS에서는 Cmd+C·Cmd+X가 온 것이고, Ctrl+C는 보통 키로 따로 온다.
+                egui::Event::Copy | egui::Event::Cut if cfg!(target_os = "macos") => {}
                 // Ctrl+C·Ctrl+X는 egui가 복사·잘라내기로 바꿔 보내므로 제어 문자로 되돌린다.
                 egui::Event::Copy => out.push(0x03),
                 egui::Event::Cut => out.push(0x18),
@@ -451,6 +454,7 @@ fn key_bytes(key: egui::Key, modifiers: egui::Modifiers, app_cursor: bool) -> Op
         Key::Tab => b"\t".to_vec(),
         // ConPTY는 홀로 온 ESC 바이트를 다음 입력이 올 때까지 붙잡아 둔다.
         // win32-input-mode 형식(누름·뗌)으로 보내면 바로 Esc 키로 전달된다.
+        Key::Escape if cfg!(not(windows)) => vec![0x1b],
         Key::Escape => b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_".to_vec(),
         Key::ArrowUp => arrow(b'A'),
         Key::ArrowDown => arrow(b'B'),
@@ -622,8 +626,8 @@ mod tests {
         let ctx = Context::default();
         let cwd = std::env::temp_dir();
         let mut term = Term::spawn(
-            Path::new("cmd.exe"),
-            &["/c".into(), "echo 한글 출력 확인".into()],
+            Path::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }),
+            &[if cfg!(windows) { "/c" } else { "-c" }.into(), "echo 한글 출력 확인".into()],
             &cwd,
             "테스트".into(),
             &ctx,

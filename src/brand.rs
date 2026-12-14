@@ -43,17 +43,15 @@ pub fn fonts(ctx: &Context) {
             .font_data
             .insert(name.into(), Arc::new(egui::FontData::from_static(data)));
     }
-    // Pretendard에 없는 글자는 맑은 고딕과 기호 글꼴이 받는다.
-    let windows = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "C:/Windows".into());
+    // Pretendard에 없는 글자는 운영체제의 글꼴이 받는다.
     let mut tail: Vec<String> = vec!["pretendard".into()];
-    for (name, file) in [("malgun", "Fonts/malgun.ttf"), ("symbols", "Fonts/seguisym.ttf")] {
-        if let Ok(data) = std::fs::read(windows.join(file)) {
+    for (index, file) in crate::platform::fonts().into_iter().enumerate() {
+        let name = format!("system-{index}");
+        if let Ok(data) = std::fs::read(file) {
             fonts
                 .font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(data)));
-            tail.push(name.into());
+                .insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+            tail.push(name);
         }
     }
     let list = fonts.families.entry(FontFamily::Proportional).or_default();
@@ -201,17 +199,10 @@ fn symbol_texture(ctx: &Context, side: usize) -> egui::TextureHandle {
     texture
 }
 
-/// Windows 설정에서 애니메이션 효과를 꺼 두었으면 거짓.
+/// 설정에서 애니메이션 효과를 꺼 두었으면 거짓.
 fn motion() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let mut on = 1_i32;
-        let read = unsafe {
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0)
-        };
-        read == 0 || on != 0
-    })
+    *ON.get_or_init(crate::platform::motion)
 }
 
 /// STUDIO MUEIL의 별빛: 작은 점들이 천천히 떠오르며 깜빡이고, 가끔 네 갈래 별이 섞인다.
@@ -427,39 +418,52 @@ pub fn sign(painter: &egui::Painter, at: Pos2, anchor: Align2, size: f32, alpha:
     );
 }
 
-/// 창과 작업 표시줄에 쓰는 아이콘. 남보라 둥근 네모 위의 두 점.
+/// 창과 작업 표시줄에 쓰는 아이콘.
 pub fn icon() -> egui::IconData {
-    const SIDE: usize = 64;
-    let mut rgba = vec![0_u8; SIDE * SIDE * 4];
-    let inside = |x: f32, y: f32| {
-        let (dx, dy) = ((x - 32.0).abs() - 18.0, (y - 32.0).abs() - 18.0);
-        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) <= 12.0
-    };
-    let disc = |x: f32, y: f32, cx: f32| ((x - cx).hypot(y - 32.0) <= 13.0) as u8 as f32;
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            if !inside(fx, fy) {
-                continue;
+    icon_image(64, 1.0)
+}
+
+/// 남보라 둥근 네모 위의 두 점을 `side`×`side` 픽셀로 그린다. `fill`은 그림이 칸을 채우는 비율이다.
+pub fn icon_image(side: usize, fill: f32) -> egui::IconData {
+    const FINE: usize = 4;
+    let claude = CLAUDE.to_array();
+    let codex = CODEX.to_array();
+    let mut rgba = Vec::with_capacity(side * side * 4);
+    for y in 0..side {
+        for x in 0..side {
+            let mut sum = [0.0_f32; 3];
+            let mut hits = 0.0;
+            for step in 0..FINE * FINE {
+                let at = |pixel: usize, part: usize| {
+                    let place = (pixel as f32 + (part as f32 + 0.5) / FINE as f32) / side as f32;
+                    ((place - 0.5) / fill + 0.5) * 64.0
+                };
+                let (fx, fy) = (at(x, step % FINE), at(y, step / FINE));
+                let (dx, dy) = ((fx - 32.0).abs() - 18.0, (fy - 32.0).abs() - 18.0);
+                if dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) > 12.0 {
+                    continue;
+                }
+                hits += 1.0;
+                let disc = |cx: f32| ((fx - cx).hypot(fy - 32.0) <= 13.0) as u8 as f32;
+                let (left, right) = (disc(24.5), disc(39.5) * 0.86);
+                for (channel, base) in [27.0_f32, 26.0, 68.0].into_iter().enumerate() {
+                    let value = base + (claude[channel] as f32 - base) * left;
+                    sum[channel] += value + (codex[channel] as f32 - value) * right;
+                }
             }
-            let mut color = [27.0_f32, 26.0, 68.0];
-            let left = disc(fx, fy, 24.5);
-            let right = disc(fx, fy, 39.5) * 0.86;
-            for (channel, value) in color.iter_mut().enumerate() {
-                *value += (CLAUDE.to_array()[channel] as f32 - *value) * left;
-                *value += (CODEX.to_array()[channel] as f32 - *value) * right;
-            }
-            let at = (y * SIDE + x) * 4;
-            rgba[at] = color[0] as u8;
-            rgba[at + 1] = color[1] as u8;
-            rgba[at + 2] = color[2] as u8;
-            rgba[at + 3] = 255;
+            let color = |channel: usize| if hits > 0.0 { (sum[channel] / hits).round() as u8 } else { 0 };
+            rgba.extend_from_slice(&[
+                color(0),
+                color(1),
+                color(2),
+                (255.0 * hits / (FINE * FINE) as f32).round() as u8,
+            ]);
         }
     }
     egui::IconData {
         rgba,
-        width: SIDE as u32,
-        height: SIDE as u32,
+        width: side as u32,
+        height: side as u32,
     }
 }
 

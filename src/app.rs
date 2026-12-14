@@ -2594,39 +2594,29 @@ impl Desktop {
     }
 
     fn spawn_cli(&self, args: &[&str]) -> Result<Child> {
-        use std::os::windows::process::CommandExt;
-        let shipped = self.location.root.join("ocm-cli.exe");
-        let path = if shipped.is_file() {
-            shipped
-        } else {
-            std::env::current_exe()
-                .ok()
-                .and_then(|path| path.parent().map(|path| path.join("ocm-cli.exe")))
-                .unwrap_or(shipped)
-        };
-        Command::new(path)
+        let mut command = Command::new(ocm::platform::cli(&self.location.root));
+        command
             .args(args)
             .current_dir(&self.location.root)
             .env("OCM_ROOT", &self.location.root)
-            .env("OCM_DATA_DIR", &self.location.data)
-            .creation_flags(0x10)
-            .spawn()
+            .env("OCM_DATA_DIR", &self.location.data);
+        ocm::platform::terminal(&mut command, &self.location.data.join("terminal"))
             .map_err(|error| trf!("CLI를 열 수 없습니다 · {error}", "Could not open the CLI · {error}").into())
     }
 
     fn bridge_guide(&self, room: &Room, source: &str) -> String {
-        let cli = self.location.root.join("ocm-cli.exe");
+        let cli = ocm::platform::cli_call(&self.location.root);
         let qualifier = if source == "dot" {
             tr("이 PC의 연결된 로컬 Codex 작업에서 실행하세요. ", "Run this from the local Codex task connected to this PC.")
         } else {
             ""
         };
         trf!(
-            "{qualifier}OCM의 “{}” 방과 협업합니다.\n방 기록 읽기\n& \"{}\" read {}\n새 작업 전달\n& \"{}\" send {} --source {} \"작업 내용\"\n사용자가 요청할 때 작업을 전달하고 반환된 결과를 알려 주세요.", "{qualifier}Collaborate with the “{}” chat in OCM.\nRead the chat\n& \"{}\" read {}\nSend new work\n& \"{}\" send {} --source {} \"what to do\"\nSend work when the user asks for it, and report the result that comes back.",
+            "{qualifier}OCM의 “{}” 방과 협업합니다.\n방 기록 읽기\n{} read {}\n새 작업 전달\n{} send {} --source {} \"작업 내용\"\n사용자가 요청할 때 작업을 전달하고 반환된 결과를 알려 주세요.", "{qualifier}Collaborate with the “{}” chat in OCM.\nRead the chat\n{} read {}\nSend new work\n{} send {} --source {} \"what to do\"\nSend work when the user asks for it, and report the result that comes back.",
             room.title,
-            cli.display(),
+            cli,
             room.id,
-            cli.display(),
+            cli,
             room.id,
             source
         )
@@ -2940,6 +2930,18 @@ fn encode(text: &str) -> String {
 }
 
 impl eframe::App for Desktop {
+    /// 메뉴의 종료(Cmd+Q)처럼 창 닫기를 거치지 않고 꺼질 때도 하던 작업을 멈추고 기록한다.
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.closing = true;
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Some(running) = &self.running
+            && Instant::now() < until
+        {
+            running.stop.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(50));
+            self.poll();
+        }
+    }
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
@@ -2963,7 +2965,9 @@ impl eframe::App for Desktop {
             self.poll_bridge();
             self.dispatch_queue(ctx);
         }
-        workspace::resize_edges(ctx);
+        if !ocm::platform::NATIVE_TITLE {
+            workspace::resize_edges(ctx);
+        }
         self.draw_workspace(ctx);
         self.draw_splash(ctx);
         let line = if self.state.dark || self.splash.is_some() {
@@ -2971,7 +2975,9 @@ impl eframe::App for Desktop {
         } else {
             Palette::get(false).line
         };
-        ocm::brand::round_window(ctx, line);
+        if !ocm::platform::NATIVE_TITLE {
+            ocm::brand::round_window(ctx, line);
+        }
         ctx.request_repaint_after(Duration::from_millis(if self.running.is_some() {
             65
         } else {

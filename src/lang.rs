@@ -25,13 +25,11 @@ pub fn set_for_thread(english: Option<bool>) {
     HERE.set(english);
 }
 
-/// 쓸 언어가 영어인지 정한다: 사용자가 고른 언어, 설치할 때 고른 언어, Windows 언어 순서.
+/// 쓸 언어가 영어인지 정한다: 사용자가 고른 언어, 설치할 때 고른 언어, 운영체제 언어 순서.
 pub fn choose(saved: Option<&str>, root: &Path) -> bool {
-    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-    const KOREAN: u16 = 0x12;
     match saved.map(str::to_owned).or_else(|| crate::setup::installed_language(root)) {
         Some(language) => language != "ko",
-        None => (unsafe { GetUserDefaultUILanguage() } & 0x3ff) != KOREAN,
+        None => !crate::platform::korean(),
     }
 }
 

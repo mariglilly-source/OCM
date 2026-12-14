@@ -1570,6 +1570,7 @@ dependencies = [
  "eframe",
  "flate2",
  "image",
+ "libc",
  "percent-encoding",
  "portable-pty",
  "regex",
