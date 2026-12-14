@@ -1,0 +1,31 @@
+[package]
+name = "ocm"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Open Collaboration Manager: Claude Code and Codex in one chat on Windows"
+license = "MIT"
+repository = "https://github.com/mariglilly-source/OCM"
+publish = false
+default-run = "ocm"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+arboard = "3.7"
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+percent-encoding = "2"
+regex = "1"
+rfd = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+portable-pty = "0.9"
+vt100 = "0.16"
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,19 @@
+.orchestra/
+.playwright-mcp/
+orchestra.config.json
+orchestra-output/
+node_modules/
+/target/
+/OCM.exe
+/ocm-cli.exe
+/dist/
+
+# 예전 웹 버전. 지금 앱은 쓰지 않는다.
+/agents.mjs
+/ocm.mjs
+/references.mjs
+/server.mjs
+/sessions.mjs
+/package.json
+/package-lock.json
+/public/
