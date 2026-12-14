@@ -695,8 +695,15 @@ mod tests {
                 .display()
                 .to_string()
         );
-        let parsed = content(cwd, "[코드](/C:/작업/src/main.rs:24)");
-        assert_eq!(parsed.links[0].target.address(), "C:/작업/src/main.rs");
+        if cfg!(windows) {
+            let parsed = content(cwd, "[코드](/C:/작업/src/main.rs:24)");
+            assert_eq!(parsed.links[0].target.address(), "C:/작업/src/main.rs");
+        } else {
+            let file = folder.join("screenshot.png");
+            let parsed = content(cwd, &format!("{} 를 보고 /theme dark, /없는/경로 는 무시", file.display()));
+            assert_eq!(parsed.links.len(), 1);
+            assert!(matches!(&parsed.links[0].target, Target::Local(path) if path == &usable_path(&file).unwrap()));
+        }
     }
 
     #[test]

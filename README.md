@@ -2,13 +2,18 @@
 
 English | [한국어](README.ko.md)
 
-OCM is a Windows desktop app that puts Claude Code and Codex in the same chat. Ask Claude and it can hand tasks to Codex, or let the two take turns on one project and read the letters they write to each other. It is written in Rust with egui and runs the CLIs you already have installed.
+OCM is a desktop app for Windows and macOS that puts Claude Code and Codex in the same chat. Ask Claude and it can hand tasks to Codex, or let the two take turns on one project and read the letters they write to each other. It is written in Rust with egui and runs the CLIs you already have installed.
+
+**The goal is to keep a large project moving.** Claude and Codex build it together, check each other's work and hand it back and forth, so you do not have to write every next prompt yourself.
+
+> [!WARNING]
+> **Joint development can use a lot of your plan.** One message from you can start up to 20 turns by default, and the usage floor that stops it early is **off** until you set it. Read [Usage and cost](#usage-and-cost) before your first long run.
 
 ![OCM](assets/screenshot.png)
 
 ## Requirements
 
-- Windows 10 or 11
+- Windows 10 or 11, or macOS 13 or later on an Intel or Apple silicon Mac
 - [Claude Code](https://claude.com/product/claude-code), signed in
 - [Codex CLI](https://openai.com/codex/) for delegation and joint development
 - Optional: FFmpeg (`ffmpeg`, `ffprobe`, `ffplay`) to preview video and audio
@@ -30,9 +35,48 @@ OCM contains neither CLI. Usage counts against your own Claude and ChatGPT plans
 
 ## Install
 
-Run `OCM-Setup-<version>.exe`, which the last command under [Build](#build) makes. The default location is `%LOCALAPPDATA%\Programs\OCM`. Running a newer installer on the same folder updates it. Uninstalling keeps the `.orchestra` folder that holds your chats.
+Download the file for your system from [Releases](https://github.com/mariglilly-source/OCM/releases/latest).
+
+### Windows
+
+Run `OCM-Setup-<version>.exe`. It is not code-signed, so SmartScreen may warn you; choose **More info → Run anyway**. The default location is `%LOCALAPPDATA%\Programs\OCM`. Running a newer installer on the same folder updates it. Uninstalling keeps the `.orchestra` folder that holds your chats.
+
+### macOS
+
+Open `OCM-<version>-mac.dmg` and drag OCM to Applications. One app runs natively on both Intel and Apple silicon.
+
+The app is not notarized by Apple, so macOS blocks it the first time. Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. You only do this once per version.
+
+### Sign in
 
 To sign in to Claude, open **Settings → Connection settings → Sign in to Claude** and follow the terminal.
+
+## How the two AIs work together
+
+- **They take turns.** Only one AI works at a time, so they never edit the same file at once. Each turn ends with a letter to the other AI, and a shared board file keeps the goal, owners and finished work.
+- **Each AI keeps one conversation.** OCM does not create a session or a sub-agent per model. When the task type changes, OCM resumes the same conversation with the model you picked for that type.
+- **Images and website copy are the exception.** Each of those tasks runs in a new conversation, and only the result comes back.
+- **In a normal chat, Claude leads.** It can hand up to four tasks per request to Codex. Each handoff starts a new Codex session.
+- **The CLIs may do more on their own.** Claude Code can start its own sub-agents while it works. OCM's model table does not control those.
+
+A joint run stops when both AIs agree the work is done and your check command succeeds, or when it reaches the turn limit (20), the time limit for one turn (120 minutes) or your usage floor. It also stops when an AI needs your decision, when an error occurs or when a plan runs out. OCM does not resume by itself after a limit resets; send the next instruction to continue.
+
+## Usage and cost
+
+OCM is free, but everything the AIs do counts against your own Claude and ChatGPT plans. If you signed in to a CLI with an API key, you pay per token. Joint development uses more than asking one AI once, because:
+
+- every turn sends the conversation so far again, and it grows as the work goes on;
+- two AIs read the same files and check each other's work, and both must confirm the end;
+- planning, coding and review start on the **Best** quality, which uses the largest models;
+- changing models inside one conversation usually means the new model cannot reuse the cached part and has to read it again.
+
+To keep it under control:
+
+1. Set **Usage floor** in the joint development menu. It is off by default. Claude's figure is known only after its CLI reports it, so treat this as a safety net and not an exact cap.
+2. Start with a few turns, look at the result, then raise the limit.
+3. Give a check command such as `npm test`, so finished work is recognized.
+4. Lower the quality in **Models by task type**. Fewer different models per AI also means less rereading.
+5. Start a new chat for a new goal.
 
 ## Useful input
 
@@ -52,17 +96,19 @@ To sign in to Claude, open **Settings → Connection settings → Sign in to Cla
 .\ocm-cli.exe duo <folder> --turns 10 --check "npm test" "goal"
 ```
 
+On macOS the command is `/Applications/OCM.app/Contents/MacOS/ocm-cli`.
+
 `send` needs OCM to be running. `duo` runs joint development without a window.
 
 ## Your data
 
-Chats are stored on your PC in `.orchestra/rooms.json` next to the program, and results in the `orchestra-output` folder of each project. OCM has no server of its own. What you send goes to Anthropic and OpenAI through their CLIs, and OCM asks npm whether a newer Claude Code or Codex is available.
+Chats are stored on your PC in `.orchestra/rooms.json` next to the program on Windows, or in `~/Library/Application Support/OCM` on macOS, and results in the `orchestra-output` folder of each project. OCM has no server of its own. What you send goes to Anthropic and OpenAI through their CLIs, and OCM asks npm whether a newer Claude Code or Codex is available.
 
 Permission modes matter: **Allow everything** lets Claude run commands and delete files without asking. Codex runs without approval prompts, inside its own sandbox that can write to the project folder.
 
 ## Build
 
-You need Rust 1.90 or later, the MSVC build tools and the Windows SDK.
+You need Rust 1.90 or later. On Windows, add the MSVC build tools and the Windows SDK; on macOS, the Xcode command line tools.
 
 ```powershell
 cargo test
@@ -70,7 +116,7 @@ cargo build --release --locked
 powershell -File tools\make-installer.ps1
 ```
 
-The last command writes the installer to `dist\`. Interface text sits next to the code in both languages, as `tr("한국어", "English")` and `trf!(...)`; see `src/lang.rs`. Code comments are in Korean.
+The last command writes the installer to `dist\`. On macOS, run `bash tools/make-mac-app.sh` to make the DMG. Differences between the systems live in `src/platform.rs`. Interface text sits next to the code in both languages, as `tr("한국어", "English")` and `trf!(...)`; see `src/lang.rs`. Code comments are in Korean.
 
 ## License
 

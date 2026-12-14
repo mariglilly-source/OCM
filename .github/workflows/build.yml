@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
 
   mac-app:
     runs-on: macos-15
