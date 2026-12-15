@@ -3619,7 +3619,8 @@ mod layout_tests {
         let (first, second, third) = (at("fx_shots"), at("AtlasLOD.json"), at("notes.md"));
         assert!((first.y - second.y).abs() < 1.0 && (second.y - third.y).abs() < 1.0, "{first:?} {second:?} {third:?}");
         assert!(first.x < second.x && second.x < third.x);
-        let place = root.display().to_string();
+        // 카드는 실제 경로를 보여 준다. 임시 폴더는 짧은 이름이나 링크로 시작할 수 있다.
+        let place = ocm::usable_path(&root).unwrap().display().to_string();
         assert!(list.iter().filter(|(text, _)| *text == place).count() >= 3, "{list:?}");
         let _ = fs::remove_dir_all(&root);
         ocm::lang::set_for_thread(None);
