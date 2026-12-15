@@ -26,6 +26,57 @@ pub(super) struct Tab {
     pub(super) path: PathBuf,
     title: String,
     body: Body,
+    /// 이미지를 볼 때 좌우 방향키로 넘겨 볼 같은 폴더의 이미지들. 처음 볼 때 한 번 읽는다.
+    album: Option<Arc<Vec<PathBuf>>>,
+}
+
+/// 같은 폴더의 이미지를 이름 순서로. 숫자는 크기대로 세어 `2`가 `10`보다 앞에 온다.
+pub(super) fn album(path: &Path) -> Vec<PathBuf> {
+    let Some(folder) = path.parent() else { return vec![path.to_owned()] };
+    let mut found: Vec<PathBuf> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .take(5_000)
+                .map(|entry| entry.path())
+                .filter(|item| media::kind(item) == Kind::Image && item.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    let key = |item: &PathBuf| {
+        let name = media::file_name(item).to_lowercase();
+        let mut parts: Vec<(u8, u64, String)> = Vec::new();
+        let mut rest = name.as_str();
+        while !rest.is_empty() {
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            if digits > 0 {
+                parts.push((0, rest[..digits].parse().unwrap_or(u64::MAX), String::new()));
+                rest = &rest[digits..];
+            } else {
+                let end = rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len());
+                parts.push((1, 0, rest[..end].to_owned()));
+                rest = &rest[end..];
+            }
+        }
+        parts
+    };
+    found.sort_by_cached_key(key);
+    if !found.iter().any(|item| item == path) {
+        found.push(path.to_owned());
+    }
+    found
+}
+
+/// 파일을 다른 스레드에서 읽기 시작한다.
+fn load(ctx: &Context, cache: PathBuf, path: PathBuf) -> Receiver<Result<Doc>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let _ = fs::create_dir_all(&cache);
+        let _ = tx.send(preview::load(&path, &cache));
+        ctx.request_repaint();
+    });
+    rx
 }
 
 #[derive(Default)]
@@ -254,17 +305,12 @@ impl Desktop {
                 "미리보기 탭은 {MAX_TABS}개까지 열립니다. 가장 먼저 연 탭을 닫았습니다.", "Up to {MAX_TABS} preview tabs can be open. The oldest tab was closed."
             ));
         }
-        let (tx, rx) = mpsc::channel();
-        let (source, cache, ctx) = (path.clone(), self.location.data.join("preview"), ctx.clone());
-        thread::spawn(move || {
-            let _ = fs::create_dir_all(&cache);
-            let _ = tx.send(preview::load(&source, &cache));
-            ctx.request_repaint();
-        });
+        let rx = load(ctx, self.location.data.join("preview"), path.clone());
         self.viewer.tabs.push(Tab {
             title: media::file_name(&path),
             path,
             body: Body::Loading(rx),
+            album: None,
         });
         self.viewer.active = Some(self.viewer.tabs.len() - 1);
     }
@@ -429,8 +475,54 @@ impl Desktop {
         }
     }
 
+    /// 보고 있는 이미지 탭을 같은 폴더의 앞(-1)이나 뒤(+1) 이미지로 바꾼다. 탭은 늘지 않는다.
+    pub(super) fn step_image(&mut self, ctx: &Context, index: usize, step: isize) {
+        let cache = self.location.data.join("preview");
+        let Some(tab) = self.viewer.tabs.get_mut(index) else { return };
+        let Some(album) = tab.album.clone() else { return };
+        let Some(at) = album.iter().position(|item| *item == tab.path) else { return };
+        let Some(next) = at.checked_add_signed(step).and_then(|to| album.get(to)) else { return };
+        tab.path = next.clone();
+        tab.title = media::file_name(next);
+        tab.body = Body::Loading(load(ctx, cache, next.clone()));
+    }
+
     fn tab_body(&mut self, ui: &mut Ui, p: Palette, index: usize) {
         use workspace::{Icon, icon_button};
+        let path = self.viewer.tabs[index].path.clone();
+        if media::kind(&path) == Kind::Image && self.viewer.tabs[index].album.is_none() {
+            self.viewer.tabs[index].album = Some(Arc::new(album(&path)));
+        }
+        let pictures = self.viewer.tabs[index].album.clone().filter(|list| list.len() > 1);
+        if let Some(list) = &pictures {
+            let at = list.iter().position(|item| *item == path).unwrap_or(0);
+            let mut step = 0;
+            // 글을 쓰는 중이 아닐 때만 방향키로 넘긴다.
+            if !ui.ctx().wants_keyboard_input() {
+                ui.input(|input| {
+                    if input.key_pressed(egui::Key::ArrowLeft) {
+                        step = -1;
+                    } else if input.key_pressed(egui::Key::ArrowRight) {
+                        step = 1;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.add_enabled(at > 0, Button::new("‹").min_size(egui::vec2(30.0, 26.0))).on_hover_text(tr("앞 이미지 (←)", "Previous image (←)")).clicked() {
+                    step = -1;
+                }
+                ui.label(RichText::new(format!("{} / {}", at + 1, list.len())).size(12.0).color(p.muted));
+                if ui.add_enabled(at + 1 < list.len(), Button::new("›").min_size(egui::vec2(30.0, 26.0))).on_hover_text(tr("다음 이미지 (→)", "Next image (→)")).clicked() {
+                    step = 1;
+                }
+                ui.label(RichText::new(tr("같은 폴더의 이미지 · ←/→ 키로 넘기기", "Images in this folder · ←/→ to browse")).size(11.5).color(p.muted));
+            });
+            if step != 0 {
+                self.step_image(ui.ctx(), index, step);
+                ui.ctx().request_repaint();
+            }
+        }
         let path = self.viewer.tabs[index].path.clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -606,6 +698,19 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_keys_walk_the_images_of_one_folder_in_name_order() {
+        let folder = std::env::temp_dir().join(format!("ocm-album-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["shot10.png", "shot2.png", "shot1.png", "notes.txt"] {
+            fs::write(folder.join(name), b"x").unwrap();
+        }
+        let names: Vec<String> = album(&folder.join("shot2.png")).iter().map(|item| media::file_name(item)).collect();
+        assert_eq!(names, ["shot1.png", "shot2.png", "shot10.png"]);
+        let _ = fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn preview_tabs_stop_at_ten_and_close_one_by_one() {

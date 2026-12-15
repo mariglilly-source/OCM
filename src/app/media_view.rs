@@ -1,5 +1,10 @@
 use super::*;
 
+/// 그림을 크게 보여 줄 링크인지: 이미지와 내 PC의 영상.
+fn has_stage(link: &Link) -> bool {
+    matches!(link.kind, Kind::Image | Kind::Video) && !(link.kind == Kind::Video && matches!(link.target, Target::Web(_)))
+}
+
 pub(super) fn paste_released(ctx: &Context) -> bool {
     // egui-winit converts the press to a text-paste event but forwards the key release.
     ctx.input(|input| {
@@ -248,175 +253,160 @@ impl Desktop {
         }
     }
 
-    pub(super) fn render_link(
-        &mut self,
-        ui: &mut Ui,
-        p: Palette,
-        link: &Link,
-        output: Option<&Output>,
-    ) {
-        use workspace::{Icon, draw_icon, icon_button};
-        let position = ui.next_widget_position().y;
-        let visible = position < ui.clip_rect().bottom() && position + 265.0 > ui.clip_rect().top();
-        let is_media = matches!(link.kind, Kind::Image | Kind::Video);
-        let external_video = link.kind == Kind::Video && matches!(link.target, Target::Web(_));
-        let has_stage = is_media && !external_video;
-        let requires_click = link.target.preview_on_request();
-        if visible && has_stage && !requires_click && !self.previews.contains_key(&link.target) {
-            self.start_preview(ui.ctx(), link, output);
-        }
-        let texture = self
-            .previews
-            .get_mut(&link.target)
-            .and_then(|preview| match preview {
-                PreviewImage::Ready(anim, used) => {
-                    if visible {
-                        *used = ui.ctx().cumulative_frame_nr();
+    /// 메시지에 딸린 파일·폴더·주소를 카드로 늘어놓는다. 빈 가로 공간을 써서 세로 길이를 줄인다.
+    /// 이미지와 영상은 그림이 보이는 큰 카드, 나머지는 이름과 위치만 보이는 작은 카드다.
+    pub(super) fn link_cards(&mut self, ui: &mut Ui, p: Palette, items: Vec<(Link, Option<Output>)>) {
+        const GAP: f32 = 8.0;
+        let (pictures, files): (Vec<_>, Vec<_>) = items.into_iter().partition(|(link, _)| has_stage(link));
+        let full = ui.available_width();
+        for (group, widest, height) in [(pictures, 236.0, 176.0), (files, 280.0, 54.0)] {
+            if group.is_empty() {
+                continue;
+            }
+            let columns = (((full + GAP) / (widest + GAP)).ceil() as usize).max(1);
+            let width = ((full - GAP * (columns - 1) as f32) / columns as f32).min(widest).max(120.0);
+            ui.add_space(4.0);
+            for row in group.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for (link, output) in row {
+                        self.link_card(ui, p, link, output.as_ref(), egui::vec2(width, height));
                     }
-                    Some(anim.clone())
-                }
-                PreviewImage::Failed => None,
-            });
-        let address = link.target.address();
-        // 끌어서 첨부하거나 오른쪽 클릭 메뉴에 쓸 실제 파일 위치.
+                });
+                ui.add_space(GAP - ui.spacing().item_spacing.y);
+            }
+        }
+    }
+
+    fn link_card(&mut self, ui: &mut Ui, p: Palette, link: &Link, output: Option<&Output>, size: Vec2) {
+        use workspace::{Icon, draw_icon, icon_button};
+        let local = matches!(link.target, Target::Local(_));
+        let (rect, response) =
+            ui.allocate_exact_size(size, if local { egui::Sense::click_and_drag() } else { egui::Sense::click() });
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
         let file_path = match (output, &link.target) {
             (Some(file), _) => file.open_path().ok(),
             (None, Target::Local(path)) => Some(path.clone()),
             _ => None,
         };
-        let width = ui
-            .available_width()
-            .min(if has_stage { 420.0 } else { 346.0 });
-        let local = matches!(link.target, Target::Local(_));
-        let (action, hint) = match (local, link.kind) {
-            (true, Kind::Video) => (Icon::Play, tr("플레이어에서 재생", "Play in player")),
-            (false, Kind::Video) => (Icon::Play, tr("브라우저에서 재생", "Play in browser")),
-            (false, _) => (Icon::Open, tr("브라우저에서 열기", "Open in browser")),
-            (true, _) => (Icon::Open, tr("열기", "Open")),
+        let folder = file_path.as_ref().is_some_and(|path| path.is_dir());
+        let pointer = ui.rect_contains_pointer(rect);
+        let painter = ui.painter().clone();
+        painter.rect(
+            rect,
+            10.0,
+            p.surface,
+            Stroke::new(1.0_f32, if pointer { p.muted } else { p.line }),
+            egui::StrokeKind::Inside,
+        );
+        let stage = has_stage(link);
+        let requires_click = link.target.preview_on_request();
+        let mut text_top = rect.top() + 9.0;
+        let text_left;
+        if stage {
+            let picture = egui::Rect::from_min_max(rect.min + egui::vec2(6.0, 6.0), egui::pos2(rect.right() - 6.0, rect.bottom() - 46.0));
+            painter.rect_filled(picture, 6.0, p.main);
+            if !requires_click && !self.previews.contains_key(&link.target) {
+                self.start_preview(ui.ctx(), link, output);
+            }
+            let note = match self.previews.get_mut(&link.target) {
+                Some(PreviewImage::Ready(anim, used)) => {
+                    *used = ui.ctx().cumulative_frame_nr();
+                    let image = anim.size();
+                    let scale = (picture.width() / image.x).min(picture.height() / image.y).min(2.0);
+                    egui::Image::new(anim.frame(ui.ctx()))
+                        .corner_radius(4.0)
+                        .paint_at(ui, egui::Rect::from_center_size(picture.center(), image * scale));
+                    None
+                }
+                Some(PreviewImage::Failed) => Some(tr("미리보기를 만들지 못했습니다", "No preview")),
+                None if self.preview_jobs.iter().any(|(item, _)| item == &link.target) => {
+                    Some(tr("불러오는 중", "Loading"))
+                }
+                None => Some(tr("눌러서 미리보기", "Click to preview")),
+            };
+            if let Some(note) = note {
+                painter.text(picture.center(), Align2::CENTER_CENTER, note, egui::FontId::proportional(11.5), p.muted);
+            }
+            if link.kind == Kind::Video {
+                let play = egui::Rect::from_center_size(picture.center(), Vec2::splat(32.0));
+                painter.rect_filled(play, 16.0, Color32::from_black_alpha(186));
+                draw_icon(&painter, play.center(), Icon::Play, Color32::WHITE);
+            }
+            text_top = picture.bottom() + 5.0;
+            text_left = rect.left() + 8.0;
+        } else {
+            let glyph = match link.kind {
+                _ if folder => Icon::Folder,
+                Kind::Web => Icon::Open,
+                Kind::Image => Icon::Photo,
+                _ => Icon::File,
+            };
+            draw_icon(&painter, egui::pos2(rect.left() + 20.0, rect.center().y), glyph, p.muted);
+            text_left = rect.left() + 36.0;
+        }
+        // 마우스를 올리면 오른쪽 위에 폴더 열기·경로 복사 단추가 나온다.
+        let buttons = if local { 2.0 } else { 1.0 } * 28.0;
+        let text_right = rect.right() - if pointer && !stage { buttons + 8.0 } else { 10.0 };
+        let name = egui::Rect::from_min_max(egui::pos2(text_left, text_top), egui::pos2(text_right, text_top + 18.0));
+        workspace::single_line(ui, name, &link.caption, 12.8, p.ink);
+        let place = match (&link.target, &file_path) {
+            (Target::Web(url), _) => format!("{}{}", url.host_str().unwrap_or_default(), url.path()),
+            (_, Some(path)) => path.parent().map(|parent| parent.display().to_string()).unwrap_or_default(),
+            (Target::Local(path), None) => path.display().to_string(),
         };
-        ui.add_space(2.0);
-        Frame::new()
-            .fill(p.surface)
-            .corner_radius(12.0)
-            .stroke(Stroke::new(1.0_f32, p.line))
-            .inner_margin(Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.set_width((width - 18.0).max(1.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let (symbol, _) =
-                        ui.allocate_exact_size(egui::vec2(22.0, 30.0), egui::Sense::hover());
-                    let glyph = match link.kind {
-                        Kind::Image => Icon::Photo,
-                        Kind::Video => Icon::Play,
-                        Kind::Web => Icon::Open,
-                        Kind::File => Icon::File,
-                    };
-                    draw_icon(ui.painter(), symbol.center(), glyph, p.muted);
-                    let actions_width = if local { 96.0 } else { 64.0 };
-                    let (title, response) = ui.allocate_exact_size(
-                        egui::vec2((ui.available_width() - actions_width).max(1.0), 30.0),
-                        if local { egui::Sense::click_and_drag() } else { egui::Sense::hover() },
-                    );
-                    if response.clicked() {
-                        self.preview_link(ui.ctx(), link, output);
-                    }
-                    if let Some(path) = &file_path {
-                        self.file_actions(ui.ctx(), &response, path);
-                    }
-                    let response = if local {
-                        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    } else {
-                        response
-                    };
-                    response.on_hover_text(format!("{}\n{address}", link.caption));
-                    workspace::single_line(ui, title, &link.caption, 12.8, p.ink);
-                    if icon_button(ui, p, action, hint, [30.0, 30.0], false).clicked() {
-                        self.open_link(link, output);
-                    }
-                    if let Target::Local(path) = &link.target {
-                        if icon_button(ui, p, Icon::Folder, ocm::platform::show_in_folder(), [30.0, 30.0], false)
-                            .clicked()
-                        {
-                            let result = match output {
-                                Some(file) => {
-                                    file.open_path().and_then(|path| media::reveal(&path))
-                                }
-                                None => media::reveal(path),
-                            };
-                            if let Err(error) = result {
+        let where_ = egui::Rect::from_min_max(egui::pos2(text_left, name.bottom()), egui::pos2(text_right, name.bottom() + 17.0));
+        workspace::single_line(ui, where_, &place, 11.3, p.muted);
+        if let Some(path) = &file_path {
+            self.file_actions(ui.ctx(), &response, path);
+        }
+        let hint = match (local, folder) {
+            (false, _) => tr("누르면 브라우저에서 엽니다", "Click to open in the browser"),
+            (true, true) => tr("누르면 폴더를 엽니다", "Click to open the folder"),
+            (true, false) => tr("누르면 오른쪽에서 미리봅니다 · 끌어서 입력창에 놓으면 첨부", "Click to preview on the right · drag to the input box to attach"),
+        };
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{}\n{}\n{hint}", link.caption, link.target.address()));
+        if response.clicked() {
+            if stage && requires_click && !self.previews.contains_key(&link.target) {
+                self.start_preview(ui.ctx(), link, output);
+            } else if local {
+                self.preview_link(ui.ctx(), link, output);
+            } else {
+                self.open_link(link, output);
+            }
+        }
+        if pointer {
+            let top = if stage { rect.top() + 10.0 } else { rect.center().y - 14.0 };
+            let area = egui::Rect::from_min_size(egui::pos2(rect.right() - buttons - (if stage { 10.0 } else { 6.0 }), top), egui::vec2(buttons, 28.0));
+            if stage {
+                painter.rect_filled(area.expand(2.0), 8.0, p.surface.gamma_multiply(0.92));
+            }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if local && icon_button(ui, p, Icon::Folder, ocm::platform::show_in_folder(), [28.0, 28.0], false).clicked() {
+                    match &file_path {
+                        Some(path) => {
+                            if let Err(error) = media::reveal(path) {
                                 self.error(error);
                             }
                         }
+                        None => self.error(tr("찾을 수 없습니다.", "Not found.")),
                     }
-                    let copy = if local {
-                        tr("경로 복사", "Copy path")
-                    } else {
-                        tr("주소 복사", "Copy address")
-                    };
-                    if icon_button(ui, p, Icon::Copy, copy, [30.0, 30.0], false).clicked() {
-                        ui.ctx().copy_text(address);
-                        self.notice(tr("클립보드에 복사했습니다.", "Copied to the clipboard."));
-                    }
-                });
-                if let Some(anim) = &texture {
-                    let size = anim.size();
-                    let scale = (ui.available_width() / size.x).min(222.0 / size.y).min(1.0);
-                    let image_size = size * scale;
-                    let (stage, hit) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), image_size.y.max(76.0)),
-                        if local { egui::Sense::click_and_drag() } else { egui::Sense::click() },
-                    );
-                    if let Some(path) = &file_path {
-                        self.file_actions(ui.ctx(), &hit, path);
-                    }
-                    ui.painter().rect_filled(stage, 5.0, p.main);
-                    let media_rect = egui::Rect::from_center_size(stage.center(), image_size);
-                    let frame = if visible { anim.frame(ui.ctx()) } else { &anim.frames[0].0 };
-                    egui::Image::new(frame)
-                        .corner_radius(5.0)
-                        .paint_at(ui, media_rect);
-                    if link.kind == Kind::Video {
-                        let play = egui::Rect::from_center_size(stage.center(), Vec2::splat(32.0));
-                        ui.painter()
-                            .rect_filled(play, 16.0, Color32::from_black_alpha(186));
-                        draw_icon(ui.painter(), play.center(), Icon::Play, Color32::WHITE);
-                    }
-                    let title = if local { tr("누르면 오른쪽에서 미리보기 · 끌어서 입력창에 놓으면 첨부", "Click to preview on the right · drag to the input box to attach") } else { hint };
-                    if hit.on_hover_text(title).clicked() {
-                        if local {
-                            self.preview_link(ui.ctx(), link, output);
-                        } else {
-                            self.open_link(link, output);
-                        }
-                    }
-                } else if has_stage {
-                    let pending = self
-                        .preview_jobs
-                        .iter()
-                        .any(|(item, _)| item == &link.target);
-                    let failed =
-                        matches!(self.previews.get(&link.target), Some(PreviewImage::Failed));
-                    ui.vertical_centered(|ui| {
-                        if pending {
-                            ui.label(RichText::new(tr("미리보기 불러오는 중", "Loading preview")).small().color(p.muted));
-                        } else if (requires_click || failed)
-                            && ui
-                                .add(
-                                    Button::new(if failed {
-                                        tr("미리보기 다시 시도", "Retry preview")
-                                    } else {
-                                        tr("미리보기 불러오기", "Load preview")
-                                    })
-                                    .frame(false),
-                                )
-                                .clicked()
-                        {
-                            self.start_preview(ui.ctx(), link, output);
-                        }
+                }
+                let copy = if local { tr("경로 복사", "Copy path") } else { tr("주소 복사", "Copy address") };
+                if icon_button(ui, p, Icon::Copy, copy, [28.0, 28.0], false).clicked() {
+                    ui.ctx().copy_text(match &file_path {
+                        Some(path) => path.display().to_string(),
+                        None => link.target.address(),
                     });
+                    self.notice(tr("클립보드에 복사했습니다.", "Copied to the clipboard."));
                 }
             });
+        }
     }
 
     /// 내 PC의 파일이면 오른쪽 미리보기 탭으로 연다.

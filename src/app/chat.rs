@@ -127,10 +127,64 @@ fn choice(ui: &mut Ui, p: Palette, text: &str, primary: bool) -> egui::Response 
     )
 }
 
+/// 본문 속 링크 하나: 보이는 글자의 위치(바이트)와 대상.
+pub(super) type TextLink = (std::ops::Range<usize>, Target);
+
 /// AI의 답에 쓰인 Markdown을 읽기 좋게 옮긴다: 제목, 굵은 글씨, 코드, 글머리표.
 /// 표와 링크는 글자 그대로 둔다.
 pub(super) fn markdown(text: &str, p: Palette, size: f32, width: f32) -> egui::text::LayoutJob {
+    markdown_links(text, p, size, width, &[]).0
+}
+
+/// 글 조각을 넣으면서, 그 안의 경로·주소를 링크 모양으로 따로 떼어 적는다.
+fn linked(
+    job: &mut egui::text::LayoutJob,
+    found: &mut Vec<TextLink>,
+    mut piece: &str,
+    mut leading: f32,
+    format: egui::TextFormat,
+    spans: &[(String, Target)],
+    color: Color32,
+) {
+    loop {
+        let next = spans
+            .iter()
+            .filter(|(shown, _)| !shown.is_empty())
+            .filter_map(|(shown, target)| piece.find(shown.as_str()).map(|at| (at, shown.len(), target)))
+            .min_by_key(|(at, length, _)| (*at, usize::MAX - length));
+        let Some((at, length, target)) = next else {
+            job.append(piece, leading, format);
+            return;
+        };
+        if at > 0 {
+            job.append(&piece[..at], leading, format.clone());
+            leading = 0.0;
+        }
+        let start = job.text.len();
+        job.append(
+            &piece[at..at + length],
+            leading,
+            egui::TextFormat { color, underline: Stroke::new(1.0_f32, color.gamma_multiply(0.6)), ..format.clone() },
+        );
+        leading = 0.0;
+        found.push((start..job.text.len(), target.clone()));
+        piece = &piece[at + length..];
+        if piece.is_empty() {
+            return;
+        }
+    }
+}
+
+/// `markdown`과 같되, `spans`에 적힌 경로·주소를 링크 모양으로 그리고 그 자리를 알려 준다.
+pub(super) fn markdown_links(
+    text: &str,
+    p: Palette,
+    size: f32,
+    width: f32,
+    spans: &[(String, Target)],
+) -> (egui::text::LayoutJob, Vec<TextLink>) {
     use egui::{FontFamily, FontId, TextFormat};
+    let mut found: Vec<TextLink> = Vec::new();
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let plain = |size: f32| TextFormat { font_id: FontId::proportional(size), color: p.ink, ..Default::default() };
@@ -189,14 +243,14 @@ pub(super) fn markdown(text: &str, p: Palette, size: f32, width: f32) -> egui::t
             };
             if !piece.is_empty() {
                 let format = if mono { code.clone() } else if heavy { strong(size) } else { plain(size) };
-                job.append(piece, std::mem::take(&mut first), format);
+                linked(&mut job, &mut found, piece, std::mem::take(&mut first), format, spans, p.action);
             }
             let Some((at, mark)) = mark else { break };
             if mark == 2 { heavy = !heavy } else { mono = !mono }
             rest = &rest[at + mark..];
         }
     }
-    job
+    (job, found)
 }
 
 /// 사용자의 말풍선. 오른쪽에 붙고, 글 길이에 맞춰 줄어든다.
@@ -501,6 +555,71 @@ impl Desktop {
         row
     }
 
+    /// AI가 쓴 본문. 그 안의 파일·폴더 경로와 웹 주소는 눌러서 연다.
+    /// 파일은 오른쪽 미리보기로, 폴더는 탐색기로, 웹 주소는 브라우저로 열린다.
+    pub(super) fn rich_text(&mut self, ui: &mut Ui, p: Palette, text: &str, spans: &[(String, Target)]) {
+        let (job, links) = markdown_links(text, p, 14.5, ui.available_width(), spans);
+        if links.is_empty() {
+            ui.add(egui::Label::new(job).selectable(true));
+            return;
+        }
+        let chars: Vec<(usize, usize)> = links
+            .iter()
+            .map(|(range, _)| (job.text[..range.start].chars().count(), job.text[..range.end].chars().count()))
+            .collect();
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        let response = ui.add(egui::Label::new(egui::WidgetText::Galley(galley.clone())).selectable(true));
+        let origin = response.rect.min.to_vec2();
+        // 글자 하나가 그림 글자 하나다. 줄바꿈 글자만 그림이 없다.
+        let mut boxes: Vec<Vec<egui::Rect>> = vec![Vec::new(); links.len()];
+        let mut index = 0;
+        for row in &galley.rows {
+            let mut line: Vec<Option<egui::Rect>> = vec![None; links.len()];
+            for glyph in &row.glyphs {
+                for (slot, (start, end)) in chars.iter().enumerate() {
+                    if (*start..*end).contains(&index) {
+                        let rect = glyph.logical_rect().translate(row.pos.to_vec2() + origin);
+                        line[slot] = Some(line[slot].map_or(rect, |previous| previous.union(rect)));
+                    }
+                }
+                index += 1;
+            }
+            if row.ends_with_newline {
+                index += 1;
+            }
+            for (slot, rect) in line.into_iter().enumerate() {
+                boxes[slot].extend(rect);
+            }
+        }
+        for (slot, ((_, target), rects)) in links.iter().zip(boxes).enumerate() {
+            for (part, rect) in rects.into_iter().enumerate() {
+                let hit = ui.interact(rect, response.id.with(("link", slot, part)), egui::Sense::click());
+                if let Target::Local(path) = target {
+                    self.file_actions(ui.ctx(), &hit, path);
+                }
+                let hint = match target {
+                    Target::Web(_) => tr("누르면 브라우저에서 엽니다", "Click to open in the browser"),
+                    Target::Local(path) if path.is_dir() => tr("누르면 폴더를 엽니다", "Click to open the folder"),
+                    Target::Local(_) => tr("누르면 오른쪽에서 미리봅니다", "Click to preview on the right"),
+                };
+                let hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{hint}", target.address()));
+                if hit.clicked() {
+                    match target {
+                        Target::Local(path) if path.is_file() => self.open_preview(ui.ctx(), path),
+                        Target::Local(path) if !path.exists() => {
+                            self.error(trf!("찾을 수 없습니다 · {}", "Not found · {}", path.display()))
+                        }
+                        _ => {
+                            if let Err(error) = target.open() {
+                                self.error(error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 이미지 파일의 작은 그림. 누르면 오른쪽 미리보기로 열리고, 끌어서 입력창에 놓으면 첨부된다.
     fn thumb(&mut self, ui: &mut Ui, p: Palette, path: &Path, size: Vec2) {
         let link = Link {
@@ -769,6 +888,16 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_in_text_become_links_where_they_are_shown() {
+        let target = Target::Local(PathBuf::from(r"F:\shots\fx"));
+        let spans = vec![(r"F:\shots\fx\".to_owned(), target.clone())];
+        let (job, links) = markdown_links("- 캡처: `F:\\shots\\fx\\` 에 있습니다", Palette::get(true), 14.0, 400.0, &spans);
+        assert_eq!(links.len(), 1);
+        assert_eq!(&job.text[links[0].0.clone()], r"F:\shots\fx\");
+        assert!(links[0].1 == target);
+    }
 
     #[test]
     fn markdown_drops_marks_and_keeps_words() {

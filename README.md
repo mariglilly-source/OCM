@@ -28,7 +28,7 @@ OCM contains neither CLI. Usage counts against your own Claude and ChatGPT plans
 - **Joint development.** Give a goal and the two AIs work in turns, sharing a board file and writing letters. You can set the number of turns, a time limit, a usage floor and a command that must succeed before the work counts as done. In a Git repository each turn leaves a restore point under `refs/ocm/`, without touching your branches.
 - **Status at a glance.** A red dot means working, orange means it needs your decision, blue means finished and unread.
 - **Approvals and questions.** When Claude wants to use a tool that is not allowed yet, or asks you to choose, a card appears in the chat.
-- **Work steps and previews.** See which files were edited and which commands ran. Images, video, PDF, text, PPTX and DOCX (text only) open in a side panel.
+- **Work steps and previews.** See which files were edited and which commands ran. Images, video, PDF, text, PPTX and DOCX (text only) open in a side panel. Files, folders and links in a reply are underlined and open when clicked, and they also appear as cards side by side under the reply, each showing its folder. When an image is open, the left and right arrow keys step through the other images in the same folder.
 - **Image markup.** Click an attached image to draw on it before sending.
 - **Models by task type.** Pick which AI handles planning, coding, review, images and so on, and at what quality.
 - **Context and usage.** The input box shows how full the context is, and the sidebar shows the usage left on both plans.

@@ -2250,8 +2250,7 @@ impl Desktop {
                                             &format!("{label}  ·  "), &work, if kind == "failure" { p.error } else { p.muted }));
                                         ui.add_space(4.0);
                                     }
-                                    let job = chat::markdown(&text, p, 14.5, ui.available_width());
-                                    ui.add(egui::Label::new(job).selectable(true));
+                                    self.rich_text(ui, p, &text, &content.spans);
                                 });
                             }
                             // 첨부와 결과 파일. 내 말에 딸린 것은 말풍선처럼 오른쪽에 붙인다.
@@ -2262,32 +2261,43 @@ impl Desktop {
                             ui.horizontal_top(|ui| {
                                 ui.add_space(indent);
                                 ui.vertical(|ui| {
+                                    if mine {
+                                        ui.set_max_width(420.0);
+                                    }
+                                    let mut cards: Vec<(Link, Option<Output>)> = Vec::new();
+                                    let sessions: Vec<_> = message.refs.iter().filter(|reference| reference.path.is_none()).collect();
+                                    if !sessions.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for reference in sessions {
+                                                if ui.small_button(&reference.title).on_hover_text(if reference.kind == "session" { tr("참조 세션", "Referenced session") } else { tr("참조 파일 또는 폴더", "Referenced file or folder") }).clicked() {
+                                                    if let Some(id) = &reference.room_id { next_room = Some(id.clone()); }
+                                                }
+                                            }
+                                        });
+                                    }
                                     for reference in &message.refs {
                                         if let Some(path) = &reference.path {
-                                            self.render_link(ui, p, &Link {
+                                            cards.push((Link {
                                                 caption: reference.title.clone(),
                                                 target: Target::Local(path.clone()),
                                                 kind: media::kind(path),
-                                            }, None);
-                                            continue;
-                                        }
-                                        if ui.small_button(&reference.title).on_hover_text(if reference.kind == "session" { tr("참조 세션", "Referenced session") } else { tr("참조 파일 또는 폴더", "Referenced file or folder") }).clicked() {
-                                            if let Some(id) = &reference.room_id { next_room = Some(id.clone()); }
+                                            }, None));
                                         }
                                     }
                                     for link in content.links.iter().filter(|link| {
                                         !matches!(&link.target, Target::Local(path) if message.refs.iter().any(|item| item.path.as_ref() == Some(path))
                                             || room.files.iter().any(|file| file.message_id == message.id && file.path == *path))
                                     }) {
-                                        self.render_link(ui, p, link, None);
+                                        cards.push((Link { caption: link.caption.clone(), target: link.target.clone(), kind: link.kind }, None));
                                     }
                                     for file in room.files.iter().filter(|file| file.message_id == message.id) {
-                                        self.render_link(ui, p, &Link {
+                                        cards.push((Link {
                                             caption: file.name.clone(),
                                             target: Target::Local(file.path.clone()),
                                             kind: if file.image { Kind::Image } else { media::kind(&file.path) },
-                                        }, Some(file));
+                                        }, Some(file.clone())));
                                     }
+                                    self.link_cards(ui, p, cards);
                                 });
                             });
                         });
@@ -3575,6 +3585,43 @@ mod layout_tests {
         output.shapes.iter().for_each(|clipped| texts(&clipped.shape, &mut list));
         assert!(list.iter().any(|text| text == "· GPT-6.3 Astra · 높음"), "{list:?}");
         assert!(list.iter().any(|text| text == "하위 에이전트 2개 실행 중 · 장비 규칙 조사, Fab 후보 비교"), "{list:?}");
+        ocm::lang::set_for_thread(None);
+    }
+
+    /// 답에 나온 파일·폴더는 한 줄에 여러 장의 카드로 놓이고, 카드에 위치가 함께 보인다.
+    #[test]
+    fn result_files_sit_side_by_side_as_cards() {
+        ocm::lang::set_for_thread(Some(false));
+        let root = std::env::temp_dir().join(format!("ocm-cards-{}", store::id()));
+        fs::create_dir_all(root.join("fx_shots")).unwrap();
+        fs::write(root.join("AtlasLOD.json"), b"{}").unwrap();
+        fs::write(root.join("notes.md"), b"x").unwrap();
+        let location = Location { data: root.join("state"), root: root.clone() };
+        let ctx = Context::default();
+        let mut app = Desktop::new(location, &ctx).unwrap();
+        let mut room = Room::new("카드".into(), root.clone());
+        room.messages.push(Message::new("codex", "- 캡처: `fx_shots`\n- 근거: `AtlasLOD.json`\n- 메모: `notes.md`"));
+        let id = room.id.clone();
+        app.state.rooms.insert(0, room);
+        app.select(id);
+        fn texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push((text.galley.text().to_owned(), text.pos)),
+                egui::epaint::Shape::Vec(list) => list.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        frame(&ctx, &mut app, 1400.0, Vec::new());
+        let output = frame(&ctx, &mut app, 1400.0, Vec::new());
+        let mut list = Vec::new();
+        output.shapes.iter().for_each(|clipped| texts(&clipped.shape, &mut list));
+        let at = |name: &str| list.iter().find(|(text, _)| text == name).map(|(_, pos)| *pos).unwrap_or_else(|| panic!("{name} 없음: {list:?}"));
+        let (first, second, third) = (at("fx_shots"), at("AtlasLOD.json"), at("notes.md"));
+        assert!((first.y - second.y).abs() < 1.0 && (second.y - third.y).abs() < 1.0, "{first:?} {second:?} {third:?}");
+        assert!(first.x < second.x && second.x < third.x);
+        let place = root.display().to_string();
+        assert!(list.iter().filter(|(text, _)| *text == place).count() >= 3, "{list:?}");
+        let _ = fs::remove_dir_all(&root);
         ocm::lang::set_for_thread(None);
     }
 

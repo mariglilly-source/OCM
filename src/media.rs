@@ -401,6 +401,8 @@ pub struct Link {
 pub struct Content {
     pub text: String,
     pub links: Vec<Link>,
+    /// 본문에 보이는 글자 그대로의 경로·주소와 그 대상. 본문 안에서 눌러 열 수 있게 한다.
+    pub spans: Vec<(String, Target)>,
 }
 
 static LINKS: LazyLock<Regex> = LazyLock::new(|| {
@@ -421,6 +423,7 @@ static LINKS: LazyLock<Regex> = LazyLock::new(|| {
 
 pub fn content(cwd: &Path, text: &str) -> Content {
     let mut result: Vec<Link> = Vec::new();
+    let mut spans: Vec<(String, Target)> = Vec::new();
     let mut rendered = String::new();
     let mut cursor = 0;
     for part in LINKS.captures_iter(text) {
@@ -501,6 +504,10 @@ pub fn content(cwd: &Path, text: &str) -> Content {
             rendered.push_str(&caption);
             cursor = matched.end();
         }
+        let shown = if destination.is_some() { caption.as_str() } else { value };
+        if !shown.trim().is_empty() && !spans.iter().any(|(text, _)| text == shown) {
+            spans.push((shown.to_owned(), target.clone()));
+        }
         if result.iter().any(|previous| previous.target == target) {
             continue;
         }
@@ -514,6 +521,7 @@ pub fn content(cwd: &Path, text: &str) -> Content {
     Content {
         text: rendered,
         links: result,
+        spans,
     }
 }
 
