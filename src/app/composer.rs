@@ -33,6 +33,34 @@ pub(super) fn effort_label(effort: &str) -> &str {
     }
 }
 
+/// 실행 중 표시에 쓰는 모델 이름. `claude-opus-5-5 · high` → `Opus 5.5 · 높음`.
+pub(super) fn work_label(work: &str) -> String {
+    let mut parts = work.split(" · ").filter(|part| !part.is_empty());
+    let Some(first) = parts.next() else { return String::new() };
+    let name = if let Some((_, name)) = CLAUDE_MODELS.iter().find(|(id, _)| *id == first) {
+        (*name).to_owned()
+    } else if let Some(rest) = first.strip_prefix("gpt-") {
+        // gpt-6.3-astra → GPT-6.3 Astra
+        let mut words = rest.split('-');
+        let version = words.next().unwrap_or_default();
+        let tail: Vec<String> = words
+            .map(|word| {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+            })
+            .collect();
+        std::iter::once(format!("GPT-{version}")).chain(tail).collect::<Vec<_>>().join(" ")
+    } else if CLAUDE_EFFORTS.contains(&first) || first == "ultra" {
+        return effort_label(first).to_owned();
+    } else {
+        first.to_owned()
+    };
+    std::iter::once(name)
+        .chain(parts.map(|effort| effort_label(effort).to_owned()))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn claude_label(model: Option<&str>) -> String {
     match model {
         None => tr("기본 모델", "Default model").into(),

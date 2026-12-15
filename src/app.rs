@@ -223,6 +223,10 @@ struct Preview {
     agent: String,
     label: String,
     text: String,
+    /// 지금 쓰는 모델과 추론 수준(`모델 ID · 수준`).
+    model: String,
+    /// 돌고 있는 하위 에이전트의 설명.
+    helpers: Vec<String>,
 }
 
 enum PreviewImage {
@@ -537,6 +541,8 @@ impl Desktop {
                         agent: "claude".into(),
                         label: if ask.is_some() { tr("답을 기다리는 중", "Waiting for your answer").into() } else { tr("명령 실행 중", "Running a command").into() },
                         text: tr("창가 자연광 기준으로 시안을 다시 뽑고 있습니다.", "Redrawing the drafts based on natural window light.").into(),
+                        model: "claude-opus-5-5 · high".into(),
+                        helpers: vec![tr("참고 이미지 조사", "Research reference images").into()],
                     },
                     notes: None,
                     steps: vec![
@@ -1482,7 +1488,15 @@ impl Desktop {
             match update {
                 Event::Preview { agent, label, text } => {
                     if let Some(running) = self.run_in_mut(&room_id) {
-                        running.preview = Preview { agent, label, text };
+                        running.preview.agent = agent;
+                        running.preview.label = label;
+                        running.preview.text = text;
+                    }
+                }
+                Event::Work { model, helpers } => {
+                    if let Some(running) = self.run_in_mut(&room_id) {
+                        running.preview.model = model;
+                        running.preview.helpers = helpers;
                     }
                 }
                 Event::Stored(room) => {
@@ -2223,13 +2237,27 @@ impl Desktop {
                         let label = if running.preview.label.is_empty() { tr("작업 중", "Working").to_owned() } else { running.preview.label.clone() };
                         let text = running.preview.text.clone();
                         let steps = running.steps.clone();
+                        let model = composer::work_label(&running.preview.model);
+                        let helpers = running.preview.helpers.clone();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             avatar(ui, p, &agent, room.name(&agent), 20.0);
                             ui.label(RichText::new(room.name(&agent)).family(bold()).size(13.0).color(p.agent(&agent).accent));
                             ui.add(egui::Spinner::new().size(12.0).color(self.status(room).color()));
                             ui.label(RichText::new(label).size(12.0).color(p.muted));
+                            if !model.is_empty() {
+                                ui.label(RichText::new(format!("· {model}")).size(12.0).color(p.muted));
+                            }
                         });
+                        if !helpers.is_empty() {
+                            let list = helpers.iter().filter(|item| !item.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+                            let head = trf!("하위 에이전트 {}개 실행 중", "{} sub-agents running", helpers.len());
+                            let line = if list.is_empty() { head } else { format!("{head} · {list}") };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(27.0);
+                                ui.label(RichText::new(line).size(12.0).color(p.agent(&agent).accent));
+                            });
+                        }
                         if !steps.is_empty() {
                             self.steps_row(ui, p, "live", &steps, &room.cwd);
                         } else {
@@ -3436,6 +3464,49 @@ mod layout_tests {
         assert_eq!(app.state.rooms[0].recipient(), "codex");
         assert!(find(&output, "Codex에게 작업을 요청하세요").is_some());
         assert!(find(&output, "Codex에게").is_some());
+        ocm::lang::set_for_thread(None);
+    }
+
+    /// 일하는 중에는 이름 옆에 모델과 추론 수준을, 아래에 돌고 있는 하위 에이전트를 보여 준다.
+    #[test]
+    fn working_header_shows_the_model_and_sub_agents() {
+        ocm::lang::set_for_thread(Some(false));
+        assert_eq!(composer::work_label("claude-opus-5-5 · high"), "Opus 5.5 · 높음");
+        assert_eq!(composer::work_label("gpt-6.3-astra · xhigh"), "GPT-6.3 Astra · 매우 높음");
+        assert_eq!(composer::work_label(""), "");
+        let (ctx, mut app) = app_with_long_room();
+        let room = app.room().unwrap().id.clone();
+        let (_tx, rx) = mpsc::channel();
+        app.runs.push(Running {
+            room_id: room,
+            id: "run".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+            preview: Preview {
+                agent: "codex".into(),
+                label: "파일 편집 중".into(),
+                text: String::new(),
+                model: "gpt-6.3-astra · high".into(),
+                helpers: vec!["장비 규칙 조사".into(), "Fab 후보 비교".into()],
+            },
+            notes: None,
+            steps: Vec::new(),
+            ask: None,
+            picks: Vec::new(),
+        });
+        fn texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(list) => list.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        frame(&ctx, &mut app, 1400.0, Vec::new());
+        let output = frame(&ctx, &mut app, 1400.0, Vec::new());
+        let mut list = Vec::new();
+        output.shapes.iter().for_each(|clipped| texts(&clipped.shape, &mut list));
+        assert!(list.iter().any(|text| text == "· GPT-6.3 Astra · 높음"), "{list:?}");
+        assert!(list.iter().any(|text| text == "하위 에이전트 2개 실행 중 · 장비 규칙 조사, Fab 후보 비교"), "{list:?}");
         ocm::lang::set_for_thread(None);
     }
 

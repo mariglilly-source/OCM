@@ -355,6 +355,28 @@ pub enum Event {
     Step(String),
     /// 사용자의 승인이나 답이 있어야 다음으로 넘어간다.
     Ask(Ask),
+    /// 지금 일하는 AI의 모델·추론 수준(`모델 · 수준`)과, 돌고 있는 하위 에이전트의 설명.
+    Work { model: String, helpers: Vec<String> },
+}
+
+/// Codex 설정 파일에 적힌 기본 모델과 추론 수준.
+fn codex_defaults() -> (Option<String>, Option<String>) {
+    let path = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".codex"))
+        .join("config.toml");
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let value = |key: &str| {
+        // 표([section])가 나오기 전의 맨 위 값만 본다.
+        text.lines()
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                (name.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
+            })
+            .filter(|value| !value.is_empty())
+    };
+    (value("model"), value("model_reasoning_effort"))
 }
 
 /// AI가 사용자에게 묻는 것. 도구 사용 승인이거나, 선택지가 있는 질문이다.
@@ -809,6 +831,24 @@ fn invoke(
         });
         let _ = tx.send(Event::Step(text));
     };
+    let (model, effort) = if agent.id == "codex" {
+        let (model, effort) = codex_defaults();
+        (options.models.codex_model.clone().or(model), options.models.codex_effort.clone().or(effort))
+    } else if agent.id == "claude" {
+        (options.models.claude_model.clone(), options.models.claude_effort.clone())
+    } else {
+        (None, None)
+    };
+    let mut model = [model, effort].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    // 하위 에이전트: (도구 호출 ID, 설명, 백그라운드 여부)
+    let mut helpers: Vec<(String, String, bool)> = Vec::new();
+    let work = |model: &str, helpers: &[(String, String, bool)]| {
+        let _ = tx.send(Event::Work {
+            model: model.to_owned(),
+            helpers: helpers.iter().map(|item| item.1.clone()).collect(),
+        });
+    };
+    work(&model, &helpers);
     let mut window = None;
     let mut response = Response::default();
     let mut stderr = String::new();
@@ -868,6 +908,17 @@ fn invoke(
                 continue;
             }
             if kind == "system" && json["subtype"] == "init" {
+                // 모델을 정하지 않았으면 Claude Code가 실제로 고른 모델을 보여 준다.
+                if options.models.claude_model.is_none()
+                    && let Some(actual) = json["model"].as_str()
+                {
+                    model = [Some(actual.to_owned()), options.models.claude_effort.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    work(&model, &helpers);
+                }
                 response.session = json["session_id"].as_str().map(str::to_owned);
                 if let Some(slot) = options.started {
                     slot.set(response.session.clone());
@@ -926,6 +977,16 @@ fn invoke(
                     CONTEXT.set(Some([used, window.unwrap_or(0)]));
                 }
                 for block in json["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_use" && ["Agent", "Task"].contains(&block["name"].as_str().unwrap_or_default()) {
+                        let input = &block["input"];
+                        let about = input["description"].as_str().or(input["subagent_type"].as_str()).unwrap_or_default();
+                        helpers.push((
+                            block["id"].as_str().unwrap_or_default().to_owned(),
+                            shorten(about, 60),
+                            input["run_in_background"].as_bool() == Some(true),
+                        ));
+                        work(&model, &helpers);
+                    }
                     if block["type"] == "tool_use" && block["name"] != "AskUserQuestion" {
                         let (title, detail) = crate::context::tool_call(
                             block["name"].as_str().unwrap_or_default(),
@@ -952,6 +1013,19 @@ fn invoke(
                 }
                 partial.clear();
             }
+            if kind == "user" && json["parent_tool_use_id"].is_null() && !helpers.is_empty() {
+                let before = helpers.len();
+                for block in json["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_result" {
+                        let id = block["tool_use_id"].as_str().unwrap_or_default();
+                        // 백그라운드 하위 에이전트는 시작했다는 답만 먼저 오므로 남겨 둔다.
+                        helpers.retain(|item| item.0 != id || item.2);
+                    }
+                }
+                if helpers.len() != before {
+                    work(&model, &helpers);
+                }
+            }
             if kind == "stream_event" {
                 let item = &json["event"];
                 if item["type"] == "message_start" {
@@ -965,6 +1039,10 @@ fn invoke(
                 }
             }
             if kind == "result" {
+                if !helpers.is_empty() {
+                    helpers.clear();
+                    work(&model, &helpers);
+                }
                 // 더 보낼 것이 없으니 입력을 닫아 CLI가 끝나게 한다.
                 if let Ok(mut slot) = stdin.lock() {
                     *slot = None;
@@ -1026,6 +1104,18 @@ fn invoke(
                 }
             } else if kind == "item.started" && item["type"] != "reasoning" {
                 label = tool_label(item["type"].as_str()).into();
+            }
+            // Codex의 하위 에이전트(collab) 호출.
+            if item["type"].as_str().is_some_and(|kind| kind.starts_with("collab")) {
+                let id = item["id"].as_str().unwrap_or_default().to_owned();
+                if kind == "item.started" && !helpers.iter().any(|item| item.0 == id) {
+                    let about = item["prompt"].as_str().or(item["tool"].as_str()).unwrap_or_default();
+                    helpers.push((id, shorten(about.lines().next().unwrap_or_default(), 60), false));
+                    work(&model, &helpers);
+                } else if kind == "item.completed" {
+                    helpers.retain(|item| item.0 != id);
+                    work(&model, &helpers);
+                }
             }
             if kind == "item.completed" {
                 if let Some(text) = codex_step(item) {
@@ -1109,6 +1199,7 @@ fn tool_label(tool: Option<&str>) -> &'static str {
         "Skill" => tr("스킬 적용 중", "Applying a skill"),
         "image_generation" => tr("이미지 생성 중", "Generating an image"),
         "web_search" => tr("웹 검색 중", "Searching the web"),
+        "Agent" | "Task" | "collab_tool_call" => tr("하위 에이전트 실행 중", "Running sub-agents"),
         _ => tr("도구 실행 중", "Running a tool"),
     }
 }
@@ -2020,6 +2111,71 @@ mod tests {
         let old = version_numbers("2.1.325 (Claude Code)").unwrap().1;
         let new = version_numbers("2.1.347\n").unwrap().1;
         assert!(new > old && version_numbers("no version").is_none());
+    }
+
+    /// 진짜 Claude CLI가 하위 에이전트를 띄우면 시작과 끝이 표시 정보로 전해진다.
+    #[test]
+    #[ignore]
+    fn real_claude_reports_its_model_and_sub_agents() {
+        let executable = PathBuf::from(std::env::var("OCM_CLAUDE_EXE").expect("OCM_CLAUDE_EXE"));
+        let folder = std::env::temp_dir().join(format!("ocm-helper-{}", store::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let agent = Agent {
+            id: "claude".into(),
+            name: "Claude".into(),
+            role: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            executable: Some(executable),
+        };
+        let models = store::ModelChoice {
+            claude_model: Some("claude-haiku-5-5".into()),
+            claude_effort: Some("low".into()),
+            permission: Some("bypassPermissions".into()),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let seen = thread::spawn(move || {
+            rx.into_iter()
+                .filter_map(|event| match event {
+                    Event::Work { model, helpers } => Some((model, helpers)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let stop = AtomicBool::new(false);
+        let answer = invoke(
+            &agent,
+            "Agent 도구로 하위 에이전트를 하나만 띄워 '17 곱하기 3'을 계산하게 하고, 그 결과 숫자만 답하세요. 파일은 만들지 마세요.",
+            Invocation {
+                cwd: &folder,
+                title: "OCM 시험",
+                stop: &stop,
+                instruction: None,
+                resume: None,
+                session_id: None,
+                uuid: None,
+                material: &[],
+                images: &[],
+                started: None,
+                models: &models,
+                allow: &[],
+                limits: None,
+                once: true,
+                compact: None,
+            },
+            &tx,
+        )
+        .unwrap();
+        drop(tx);
+        let seen = seen.join().unwrap();
+        println!("answer: {}\nwork: {seen:?}", answer.text);
+        assert_eq!(seen[0].0, "claude-haiku-5-5 · low");
+        assert!(seen.iter().any(|(_, helpers)| helpers.len() == 1), "no sub-agent seen");
+        assert!(seen.last().unwrap().1.is_empty());
+        assert!(answer.text.contains("51"));
+        // 끝난 직후에는 CLI가 폴더를 잠깐 잡고 있을 수 있다.
+        let _ = fs::remove_dir_all(&folder);
     }
 
     /// 설치된 CLI와 npm의 최신 버전을 실제로 비교해 본다. 설치는 하지 않는다.
