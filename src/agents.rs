@@ -123,6 +123,11 @@ pub fn discover(
     (values, error)
 }
 
+/// 이름만으로 설치된 명령을 찾는다(예: `ant`).
+pub fn find_command(name: &str) -> Option<PathBuf> {
+    find_executable(Path::new("."), name)
+}
+
 fn find_executable(root: &Path, name: &str) -> Option<PathBuf> {
     if name.contains(['/', '\\']) {
         let path = root.join(name);
@@ -674,9 +679,18 @@ fn invoke(
         return Err(tr("작업이 중지되었습니다.", "Work stopped.").into());
     }
     drive_check(agent, options.cwd)?;
+    let paid = crate::billing::current().api(&agent.id);
+    let billing = crate::billing::env(&agent.id, options.once)?;
     STEPS.with_borrow_mut(Vec::clear);
     CONTEXT.set(None);
     let mut process = command(agent)?;
+    for (name, value) in &billing {
+        if value.is_empty() {
+            process.env_remove(name);
+        } else {
+            process.env(name, value);
+        }
+    }
     process
         .current_dir(options.cwd)
         .stdin(Stdio::piped())
@@ -839,7 +853,8 @@ fn invoke(
     } else {
         (None, None)
     };
-    let mut model = [model, effort].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let api = paid.then(|| "API".to_owned());
+    let mut model = [model, effort, api.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     // 하위 에이전트: (도구 호출 ID, 설명, 백그라운드 여부)
     let mut helpers: Vec<(String, String, bool)> = Vec::new();
     let work = |model: &str, helpers: &[(String, String, bool)]| {
@@ -896,6 +911,10 @@ fn invoke(
         };
         let kind = json["type"].as_str().unwrap_or_default();
         if agent.id == "claude" {
+            // API 크레딧으로 쓸 때 오는 한도는 구독 사용량이 아니다.
+            if kind == "rate_limit_event" && paid {
+                continue;
+            }
             if kind == "rate_limit_event" {
                 if let Some(mut limits) = options.limits.and_then(|limits| limits.lock().ok()) {
                     crate::usage::claude_event(
@@ -912,7 +931,7 @@ fn invoke(
                 if options.models.claude_model.is_none()
                     && let Some(actual) = json["model"].as_str()
                 {
-                    model = [Some(actual.to_owned()), options.models.claude_effort.clone()]
+                    model = [Some(actual.to_owned()), options.models.claude_effort.clone(), api.clone()]
                         .into_iter()
                         .flatten()
                         .collect::<Vec<_>>()
@@ -1039,6 +1058,9 @@ fn invoke(
                 }
             }
             if kind == "result" {
+                if paid && let Some(cost) = json["total_cost_usd"].as_f64() {
+                    step(trf!("API 비용 ${:.4}\n이번 실행에서 Console 계정의 크레딧으로 청구된 추정 금액입니다.", "API cost ${:.4}\nEstimated amount billed to the Console account's credits for this run.", cost));
+                }
                 if !helpers.is_empty() {
                     helpers.clear();
                     work(&model, &helpers);
@@ -2111,6 +2133,35 @@ mod tests {
         let old = version_numbers("2.1.325 (Claude Code)").unwrap().1;
         let new = version_numbers("2.1.347\n").unwrap().1;
         assert!(new > old && version_numbers("no version").is_none());
+    }
+
+    /// API 크레딧으로 설정하면 구독이 아니라 ant 로그인의 Console 계정으로 청구된다.
+    /// 크레딧이 없는 계정이면 "Credit balance is too low"로 거절되는 것이 그 증거다.
+    #[test]
+    #[ignore]
+    fn real_claude_bills_the_console_account_in_api_mode() {
+        let executable = PathBuf::from(std::env::var("OCM_CLAUDE_EXE").expect("OCM_CLAUDE_EXE"));
+        let folder = std::env::temp_dir().join(format!("ocm-api-{}", store::id()));
+        fs::create_dir_all(&folder).unwrap();
+        crate::billing::set(&crate::billing::Billing { claude_api: true, codex_api: false }, &folder);
+        let agent = Agent { id: "claude".into(), name: "Claude".into(), role: String::new(), command: String::new(), args: Vec::new(), executable: Some(executable) };
+        let models = store::ModelChoice { claude_model: Some("claude-haiku-5-5".into()), claude_effort: Some("low".into()), ..Default::default() };
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let result = invoke(&agent, "say ok", Invocation {
+            cwd: &folder, title: "OCM 시험", stop: &stop, instruction: None, resume: None, session_id: None, uuid: None,
+            material: &[], images: &[], started: None, models: &models, allow: &[], limits: None, once: true, compact: None,
+        }, &tx);
+        drop(tx);
+        let model = rx.into_iter().find_map(|event| match event { Event::Work { model, .. } => Some(model), _ => None });
+        println!("model: {model:?}\nresult: {:?}", result.as_ref().map(|answer| answer.text.clone()).map_err(|error| error.to_string()));
+        assert_eq!(model.as_deref(), Some("claude-haiku-5-5 · low · API"));
+        match result {
+            Ok(_) => assert!(STEPS.with_borrow(|steps| steps.iter().any(|step| step.starts_with("API 비용") || step.starts_with("API cost")))),
+            Err(error) => assert!(error.to_string().contains("Credit balance"), "{error}"),
+        }
+        crate::billing::set(&crate::billing::Billing::default(), &folder);
+        let _ = fs::remove_dir_all(&folder);
     }
 
     /// 진짜 Claude CLI가 하위 에이전트를 띄우면 시작과 끝이 표시 정보로 전해진다.

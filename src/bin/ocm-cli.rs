@@ -59,6 +59,7 @@ fn run() -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    ocm::billing::set(&state.billing, &location.data);
     if verb == "rooms" {
         for room in state.rooms.iter().filter(|room| room.deleted_at.is_none()) {
             println!("{}  {}", room.id, room.title);

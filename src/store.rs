@@ -377,6 +377,8 @@ pub struct State {
     pub tasks: TaskRules,
     /// 화면 언어: `ko`, `en`. 없으면 설치할 때 고른 언어나 Windows 언어를 따른다.
     pub language: Option<String>,
+    /// AI별로 구독과 API 크레딧 중 무엇을 쓸지.
+    pub billing: crate::billing::Billing,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

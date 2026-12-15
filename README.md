@@ -84,6 +84,16 @@ To keep it under control:
 4. Lower the quality in **Models by task type**. Fewer different models per AI also means less rereading.
 5. Start a new chat for a new goal.
 
+### Subscription or API credits
+
+In **Connection settings**, choose for each AI whether work uses its subscription or API credits. The choice applies only to the runs OCM starts; your sign-ins in the Claude and Codex apps stay as they are.
+
+- **Claude:** uses a saved Anthropic API key, or else the Console account you signed in to with `ant auth login`. OCM hides the subscription sign-in for that run only, so settings and chat history stay shared. The cost of each run appears in its work steps.
+- **Codex:** uses a saved OpenAI API key.
+- **Keys** are not written to the OCM history file. On Windows they are encrypted for your Windows account; on macOS they go to the Keychain.
+- **Cache:** with an API key Claude Code keeps its prompt cache for 5 minutes, so it is often gone by the time the other AI finishes its turn. OCM keeps it for an hour on continuing conversations. Writing to that cache costs more once, and each later reread costs a small part of the normal input price, so it pays off from the first reuse. One-off conversations keep the 5-minute cache.
+- The input box shows **API** next to an AI that is billed to API credits. The usage bars in the sidebar only track the subscription.
+
 ## Useful input
 
 | Input | Action |

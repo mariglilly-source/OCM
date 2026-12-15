@@ -359,6 +359,10 @@ enum SidebarAction {
 }
 
 pub struct Desktop {
+    /// 연결 설정에서 입력 중인 API 키(Claude, Codex). 저장하면 비운다.
+    key_inputs: [String; 2],
+    /// `ant auth login`으로 로그인한 Console 조직. 처음 확인하기 전에는 `None`.
+    ant_org: Option<Option<String>>,
     location: Location,
     state: State,
     _lock: File,
@@ -442,12 +446,15 @@ impl Desktop {
         }
         Palette::get(state.dark).apply(ctx, state.dark);
         let (agents, error) = agents::discover(&location.root, &state.commands);
+        ocm::billing::set(&state.billing, &location.data);
         let mut result = Self {
             location,
             state,
             _lock: lock,
             agents,
             auth: "checking",
+            key_inputs: [String::new(), String::new()],
+            ant_org: None,
             auth_rx: None,
             login_process: None,
             dialog: None,
@@ -595,6 +602,7 @@ impl Desktop {
     }
     fn save(&mut self) -> bool {
         self.visible_room = None;
+        ocm::billing::set(&self.state.billing, &self.location.data);
         if let Err(error) = self.location.save(&self.state) {
             self.error(trf!("채팅 기록 저장 실패 · {error}", "Could not save chat history · {error}"));
             false
@@ -647,6 +655,63 @@ impl Desktop {
         self.refresh_auth();
     }
 
+    /// 연결 설정의 "사용량 청구" 부분: AI별 구독/API 크레딧 선택과 API 키.
+    fn billing_settings(&mut self, ui: &mut Ui, p: Palette) {
+        ui.label(RichText::new(tr("사용량 청구", "Billing")).family(bold()));
+        ui.label(RichText::new(tr("AI마다 구독 한도와 API 크레딧 중 무엇을 쓸지 고릅니다. API는 쓴 만큼 바로 청구됩니다.", "Choose for each AI whether work uses the subscription limits or API credits. API use is billed as you go.")).small().color(p.muted));
+        for (index, agent) in ["claude", "codex"].into_iter().enumerate() {
+            ui.add_space(6.0);
+            let mut api = self.state.billing.api(agent);
+            ui.horizontal(|ui| {
+                ui.add_sized([60.0, 22.0], egui::Label::new(RichText::new(if agent == "claude" { "Claude" } else { "Codex" }).family(bold())));
+                ui.selectable_value(&mut api, false, tr("구독", "Subscription"));
+                ui.selectable_value(&mut api, true, tr("API 크레딧", "API credits"));
+            });
+            if api != self.state.billing.api(agent) {
+                if agent == "claude" { self.state.billing.claude_api = api; } else { self.state.billing.codex_api = api; }
+                self.save();
+            }
+            if !api {
+                continue;
+            }
+            let saved = ocm::billing::key(agent).is_some();
+            let status = if saved {
+                tr("저장한 API 키로 청구합니다.", "Billed with the saved API key.").to_owned()
+            } else if agent == "claude" {
+                if self.ant_org.is_none() {
+                    self.ant_org = Some(ocm::billing::ant_organization());
+                }
+                match self.ant_org.clone().flatten() {
+                    Some(org) => trf!("ant 로그인({})의 Console 크레딧으로 청구합니다.", "Billed to the Console credits of the ant sign-in ({}).", org),
+                    None => tr("API 키를 넣거나, 터미널에서 `ant auth login`으로 로그인해 주세요.", "Add an API key, or run `ant auth login` in a terminal.").to_owned(),
+                }
+            } else {
+                tr("OpenAI API 키를 넣어 주세요. 키가 없으면 Codex가 시작하지 않습니다.", "Add an OpenAI API key. Codex will not start without one.").to_owned()
+            };
+            ui.label(RichText::new(status).small().color(p.muted));
+            ui.horizontal(|ui| {
+                let hint = if agent == "claude" { "sk-ant-api…" } else { "sk-…" };
+                ui.add(TextEdit::singleline(&mut self.key_inputs[index]).password(true).hint_text(hint).desired_width(220.0));
+                if ui.add_enabled(!self.key_inputs[index].trim().is_empty(), Button::new(tr("키 저장", "Save key"))).clicked() {
+                    match ocm::billing::save_key(agent, &self.key_inputs[index]) {
+                        Ok(()) => {
+                            self.key_inputs[index].clear();
+                            self.notice(tr("API 키를 저장했습니다. OCM 기록 파일에는 넣지 않습니다.", "Saved the API key. It is not stored in the OCM history file."));
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+                if saved && ui.button(tr("키 지우기", "Remove key")).clicked() {
+                    if let Err(error) = ocm::billing::delete_key(agent) { self.error(error); }
+                }
+                if agent == "claude" && !saved && ui.button(tr("다시 확인", "Check again")).clicked() {
+                    self.ant_org = None;
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(tr("Claude를 API로 쓰면 이어 쓰는 대화의 캐시를 1시간 유지합니다. 다른 AI가 일하는 동안 캐시가 사라져 처음부터 다시 읽는 일을 줄입니다.", "When Claude uses the API, continuing conversations keep their cache for an hour, so it is not lost while the other AI works.")).small().color(p.muted));
+    }
     fn save_cli_settings(&mut self, claude: &str, codex: &str) -> bool {
         let previous = self.state.commands.clone();
         for (key, value) in [("claude", claude.trim()), ("codex", codex.trim())] {
@@ -2904,6 +2969,9 @@ impl Desktop {
                         ui.label(RichText::new(tr("브라우저에 인증 코드가 나오면 로그인 터미널에 붙여넣고 Enter를 누르세요. 종료 후 연결 상태를 자동으로 확인합니다.", "If the browser shows a code, paste it into the sign-in terminal and press Enter. The connection is checked automatically when the terminal closes.")).small().color(p.muted));
                     }
                     ui.label(RichText::new(tr("실행 파일 경로를 비우면 설치된 CLI를 자동으로 검색합니다.", "Leave the path empty to find the installed CLI automatically.")).small().color(p.muted));
+                    ui.add_space(8.0);
+                    ui.separator();
+                    self.billing_settings(ui, p);
                 }
                 Dialog::RoomTools(id) => {
                     let Some(room) = self.find(id).cloned() else { return };

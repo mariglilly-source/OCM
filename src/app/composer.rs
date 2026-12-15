@@ -449,6 +449,10 @@ impl Desktop {
                     }
                 }
             });
+            if self.state.billing.api(to) {
+                ui.label(RichText::new("API").size(10.5).family(bold()).color(p.muted))
+                    .on_hover_text(trf!("{}는 구독이 아니라 API 크레딧으로 청구됩니다", "{} is billed to API credits, not the subscription", name));
+            }
             if let Some(agent) = pick.filter(|agent| *agent != to) {
                 if let Some(slot) = self.find_mut(&room.id) {
                     slot.recipient = agent.into();
