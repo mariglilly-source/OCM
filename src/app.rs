@@ -296,6 +296,8 @@ struct Running {
     preview: Preview,
     /// 공동 개발 중이면, 다음 차례에 전달할 사용자의 말.
     notes: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    /// 공동 개발 중이면, 지금 차례를 끊고 말을 바로 전하는 스위치.
+    cut: Option<Arc<AtomicBool>>,
     /// 지금 쓰고 있는 답에 딸린 작업 과정.
     steps: Vec<String>,
     /// 사용자의 승인이나 답을 기다리는 요청과, 질문마다 고른 선택지.
@@ -558,6 +560,7 @@ impl Desktop {
                         helpers: vec![tr("참고 이미지 조사", "Research reference images").into()],
                     },
                     notes: None,
+                    cut: None,
                     steps: vec![
                         "Read · F:\\OCM-Render-Video\\2026-12-15_redesign\\samples\\sky.png".into(),
                         "Bash · cargo build --release\ncargo build --release".into(),
@@ -1032,6 +1035,7 @@ impl Desktop {
             rx,
             preview: Preview::default(),
             notes: None,
+            cut: None,
             steps: Vec::new(),
             ask: None,
             picks: Vec::new(),
@@ -1377,8 +1381,10 @@ impl Desktop {
         let stop = Arc::new(AtomicBool::new(false));
         let notes = (room.duo.on && room.mode == "live")
             .then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+        let cut = notes.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
         let duo = notes.clone().map(|notes| ocm::agents::Duo {
             notes,
+            cut: cut.clone().unwrap_or_default(),
             claude_limits: self.state.claude_limits.clone(),
         });
         let (tx, rx) = mpsc::channel();
@@ -1409,6 +1415,7 @@ impl Desktop {
             rx,
             preview: Preview::default(),
             notes,
+            cut,
             steps: Vec::new(),
             ask: None,
             picks: Vec::new(),
@@ -2372,10 +2379,27 @@ impl Desktop {
                         }
                         self.ask_card(ui, room, p);
                     }
-                    for note in self.waiting_notes(&room.id) {
+                    let cut = self.run_in(&room.id).and_then(|running| running.cut.clone());
+                    for (index, note) in self.waiting_notes(&room.id).into_iter().enumerate() {
                         ui.add_space(8.0);
                         Frame::new().fill(p.user).corner_radius(12.0).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                            ui.label(RichText::new(tr("다음 차례에 전달합니다", "Delivered on the next turn")).size(11.5).color(p.muted));
+                            ui.horizontal(|ui| {
+                                let cutting = cut.as_ref().is_some_and(|cut| cut.load(Ordering::Acquire));
+                                ui.label(RichText::new(if cutting {
+                                    tr("지금 차례를 끊고 바로 전달하는 중", "Cutting the current turn to deliver this now")
+                                } else {
+                                    tr("다음 차례에 전달합니다", "Delivered on the next turn")
+                                }).size(11.5).color(p.muted));
+                                // 첫 말에만 단추를 단다. 끊으면 기다리던 말이 모두 함께 간다.
+                                if let (0, Some(cut), false) = (index, &cut, cutting) {
+                                    if ui.small_button(tr("지금 보내기", "Send now"))
+                                        .on_hover_text(tr("지금 일하는 AI의 차례를 끊고, 같은 AI가 이 말을 바로 받아 하던 일을 이어 갑니다", "Cut the working AI's turn; the same AI gets this note right away and carries on"))
+                                        .clicked()
+                                    {
+                                        cut.store(true, Ordering::Release);
+                                    }
+                                }
+                            });
                             ui.label(note);
                         });
                     }
@@ -3596,6 +3620,7 @@ mod layout_tests {
                 helpers: vec!["장비 규칙 조사".into(), "Fab 후보 비교".into()],
             },
             notes: None,
+            cut: None,
             steps: Vec::new(),
             ask: None,
             picks: Vec::new(),
@@ -3614,6 +3639,38 @@ mod layout_tests {
         assert!(list.iter().any(|text| text == "· GPT-6.3 Astra · 높음"), "{list:?}");
         assert!(list.iter().any(|text| text == "하위 에이전트 2개 실행 중 · 장비 규칙 조사, Fab 후보 비교"), "{list:?}");
         ocm::lang::set_for_thread(None);
+    }
+
+    /// 개발 확인용: 실제 채팅 기록 복사본으로 방을 옮기고 창 폭을 바꿀 때 한 장면을 그리는 시간을 잰다.
+    /// `OCM_BENCH_DATA`에 rooms.json이 든 폴더를 준다.
+    #[test]
+    #[ignore]
+    fn timing_with_real_history() {
+        let Some(data) = std::env::var_os("OCM_BENCH_DATA") else { return };
+        let data = PathBuf::from(data);
+        let location = Location { data: data.clone(), root: data.parent().unwrap().to_owned() };
+        let ctx = Context::default();
+        let mut app = Desktop::new(location, &ctx).unwrap();
+        let rooms: Vec<String> = app.state.rooms.iter().filter(|room| room.deleted_at.is_none()).map(|room| room.id.clone()).collect();
+        let twice: Vec<String> = rooms.iter().chain(rooms.iter()).cloned().collect();
+        for id in twice {
+            let name = app.find(&id).map(|room| (room.title.clone(), room.messages.len())).unwrap();
+            let start = Instant::now();
+            app.select(id.clone());
+            let selected = start.elapsed();
+            let start = Instant::now();
+            frame(&ctx, &mut app, 1400.0, Vec::new());
+            let first = start.elapsed();
+            let start = Instant::now();
+            frame(&ctx, &mut app, 1400.0, Vec::new());
+            let steady = start.elapsed();
+            let start = Instant::now();
+            for step in 0..10 {
+                frame(&ctx, &mut app, 1400.0 - step as f32 * 7.0, Vec::new());
+            }
+            let resize = start.elapsed() / 10;
+            println!("{:<24} 메시지 {:>4} · 고르기 {selected:>9.1?} · 첫 장면 {first:>9.1?} · 평소 {steady:>8.1?} · 폭 바꾸는 중 {resize:>8.1?}", name.0, name.1);
+        }
     }
 
     /// 답에 나온 파일·폴더는 한 줄에 여러 장의 카드로 놓이고, 카드에 위치가 함께 보인다.
@@ -3830,6 +3887,37 @@ mod layout_tests {
         assert_eq!(app.queue.len(), 1, "멈춘 대기열은 보내지 않습니다");
     }
 
+    /// 마커 창의 그림에 오른쪽 단추를 누르면 복사·저장 메뉴가 뜨고, 그것으로는 칠해지지 않는다. 한 번 누르면 점이 찍힌다.
+    #[test]
+    fn markup_image_has_a_copy_and_save_menu() {
+        ocm::lang::set_for_thread(Some(true));
+        let (ctx, mut app) = app_with_long_room();
+        let room = app.room().unwrap().id.clone();
+        let white = image::RgbaImage::from_pixel(200, 120, image::Rgba([255, 255, 255, 255]));
+        app.attachments.insert(room.clone(), vec![Attachment::Clipboard(white)]);
+        frame(&ctx, &mut app, 1200.0, Vec::new());
+        app.open_markup(&ctx, &room, 0);
+        for _ in 0..5 {
+            frame(&ctx, &mut app, 1200.0, Vec::new());
+        }
+        let point = app.markup.as_ref().unwrap().canvas().center();
+        let press = |button, pressed| egui::Event::PointerButton { pos: point, button, pressed, modifiers: Default::default() };
+        frame(&ctx, &mut app, 1200.0, vec![egui::Event::PointerMoved(point)]);
+        frame(&ctx, &mut app, 1200.0, vec![press(egui::PointerButton::Primary, true)]);
+        frame(&ctx, &mut app, 1200.0, vec![press(egui::PointerButton::Primary, false)]);
+        frame(&ctx, &mut app, 1200.0, Vec::new());
+        assert_eq!(app.markup.as_ref().map(|m| m.line_count()), Some(1), "한 번 누르면 점 하나");
+        frame(&ctx, &mut app, 1200.0, vec![press(egui::PointerButton::Secondary, true)]);
+        frame(&ctx, &mut app, 1200.0, vec![press(egui::PointerButton::Secondary, false)]);
+        let output = frame(&ctx, &mut app, 1200.0, Vec::new());
+        let texts: Vec<String> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|text| text == "Copy image") && texts.iter().any(|text| text == "Save as"), "{texts:?}");
+        assert_eq!(app.markup.as_ref().map(|m| m.line_count()), Some(1), "오른쪽 단추로는 칠하지 않습니다");
+    }
+
     /// 첨부 이미지를 눌러 연 마커 창에서 칠하고 적용하면 첨부가 표시된 이미지로 바뀐다.
     #[test]
     fn markup_drag_and_apply_replaces_attachment() {
@@ -3962,6 +4050,7 @@ mod layout_tests {
             rx,
             preview: Preview::default(),
             notes: Some(notes.clone()),
+            cut: None,
             steps: Vec::new(),
             ask: None,
             picks: Vec::new(),

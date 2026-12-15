@@ -247,10 +247,10 @@ fn texture(ctx: &Context, name: String, image: image::RgbaImage) -> egui::Textur
 }
 
 /// 그림을 주어진 폭에 맞춰 한 장 그린다.
-fn fitted(ui: &mut Ui, image: &egui::TextureHandle, limit: Vec2) {
+fn fitted(ui: &mut Ui, image: &egui::TextureHandle, limit: Vec2) -> egui::Response {
     let size = image.size_vec2();
     let scale = (limit.x / size.x).min(limit.y / size.y).min(1.0);
-    ui.add(egui::Image::new(image).fit_to_exact_size(size * scale).corner_radius(6.0));
+    ui.add(egui::Image::new(image).fit_to_exact_size(size * scale).corner_radius(6.0).sense(egui::Sense::click()))
 }
 
 impl Viewer {
@@ -575,9 +575,12 @@ impl Desktop {
             Body::Image(anim) => {
                 let limit = ui.available_size();
                 let frame = anim.frame(ui.ctx()).clone();
-                ScrollArea::both().id_salt(("view", index)).show(ui, |ui| {
-                    ui.vertical_centered(|ui| fitted(ui, &frame, limit));
+                let shown = ScrollArea::both().id_salt(("view", index)).show(ui, |ui| {
+                    ui.vertical_centered(|ui| fitted(ui, &frame, limit)).inner
                 });
+                let path = self.viewer.tabs[index].path.clone();
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.image_menu(&shown.inner, &name, Some(&path), &|| Ok(image::open(&path)?.to_rgba8()));
             }
             Body::Pages(pages, total) => {
                 let width = ui.available_width() - 12.0;

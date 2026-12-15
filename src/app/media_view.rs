@@ -164,6 +164,11 @@ impl Desktop {
                             }
                             let clicked_close = response.clicked() && response.interact_pointer_pos().is_some_and(|pos| close.contains(pos));
                             let response = response.on_hover_text(trf!("{name}\n누르면 마커로 표시할 수 있습니다", "{name}\nClick to mark it up"));
+                            let source = match file {
+                                Attachment::File(path) => Some(path.as_path()),
+                                _ => None,
+                            };
+                            self.image_menu(&response, &name, source, &|| file.image());
                             if clicked_close {
                                 remove = Some(index);
                             } else if response.clicked() {

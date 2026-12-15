@@ -183,7 +183,8 @@ impl Desktop {
             let bounds = ctx.screen_rect().size() - egui::vec2(140.0, 230.0);
             let size = egui::vec2(markup.base.width() as f32, markup.base.height() as f32);
             let scale = (bounds.x / size.x).min(bounds.y / size.y).min(1.0).max(0.05);
-            let (rect, response) = ui.allocate_exact_size(size * scale, egui::Sense::drag());
+            // 오른쪽 단추 메뉴를 받으려고 누르기도 감지한다. 끌지 않고 한 번 누르면 점을 찍는다.
+            let (rect, response) = ui.allocate_exact_size(size * scale, egui::Sense::click_and_drag());
             markup.canvas = rect;
             egui::Image::new(&markup.texture).paint_at(ui, rect);
             let to_image = |pos: egui::Pos2| ((pos - rect.min) / scale).to_pos2();
@@ -193,7 +194,9 @@ impl Desktop {
                 markup.color
             };
             if response.drag_started() {
-                if let Some(pos) = response.interact_pointer_pos() {
+                // 끌기는 조금 움직인 뒤에 시작되므로 처음 누른 자리부터 긋는다.
+                let origin = ui.input(|input| input.pointer.press_origin());
+                if let Some(pos) = origin.or_else(|| response.interact_pointer_pos()) {
                     markup.lines.push(Line {
                         color,
                         width: markup.width / scale,
@@ -210,9 +213,17 @@ impl Desktop {
                     }
                 }
             }
+            if response.clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    markup.lines.push(Line { color, width: markup.width / scale, points: vec![to_image(pos)] });
+                }
+            }
             if response.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
+            // 지금까지 칠한 표시를 얹은 그림을 복사하거나 저장한다.
+            let marked = &markup;
+            self.image_menu(&response, &marked.name, None, &|| Ok(rasterize(&marked.base, &marked.lines)));
             let painter = ui.painter_at(rect);
             for line in &markup.lines {
                 let points: Vec<_> = line

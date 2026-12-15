@@ -201,6 +201,9 @@ fn duo(location: &Location, state: &store::State, args: &[String]) -> Result<()>
     room.duo.on = true;
     let mut save = None;
     let mut setup = false;
+    // 시험용: 모든 작업 종류를 가장 싼 모델로, 몇 초 뒤 말을 넣고 지금 보내기를 누른다.
+    let mut cheap = false;
+    let mut cut_after: Option<(u64, String)> = None;
     let mut goal = Vec::new();
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
@@ -226,6 +229,11 @@ fn duo(location: &Location, state: &store::State, args: &[String]) -> Result<()>
                 room.run = None;
             }
             "--setup" => setup = value == "on",
+            "--cheap" => cheap = value == "on",
+            "--cut-after" => {
+                let (seconds, note) = value.split_once(':').ok_or("--cut-after 초:말")?;
+                cut_after = Some((seconds.parse()?, note.to_owned()));
+            }
             "--save" => save = Some(std::path::PathBuf::from(value)),
             _ => return Err(trf!("알 수 없는 옵션입니다 · {arg}", "Unknown option · {arg}").into()),
         }
@@ -241,6 +249,27 @@ fn duo(location: &Location, state: &store::State, args: &[String]) -> Result<()>
     let mut shown = room.messages.len();
     let (agents, _) = agents::discover(&location.root, &state.commands);
     let (tx, rx) = std::sync::mpsc::channel();
+    let mut tasks = state.tasks.clone();
+    if cheap {
+        for (kind, _, _) in store::tasks() {
+            let (claude, codex) = store::TaskRule::level(0);
+            let owner = store::TaskRule::preset(kind).owner;
+            tasks.insert(kind.into(), store::TaskRule { owner, claude, codex });
+        }
+    }
+    let notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let cut: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+    if let Some((seconds, note)) = cut_after {
+        let (notes, cut) = (notes.clone(), cut.clone());
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_secs(seconds));
+            if let Ok(mut list) = notes.lock() {
+                list.push(note);
+            }
+            cut.store(true, std::sync::atomic::Ordering::Release);
+            eprintln!("[{seconds}초] 말을 넣고 지금 보내기를 눌렀습니다");
+        });
+    }
     let job = agents::Job {
         room,
         agents,
@@ -250,9 +279,10 @@ fn duo(location: &Location, state: &store::State, args: &[String]) -> Result<()>
         prompt_dir: location.data.join("prompts"),
         stop: Default::default(),
         tx,
-        tasks: state.tasks.clone(),
+        tasks,
         duo: (!setup).then(|| agents::Duo {
-            notes: Default::default(),
+            notes,
+            cut,
             claude_limits: state.claude_limits.clone(),
         }),
         setup,

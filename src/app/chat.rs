@@ -273,7 +273,10 @@ pub(super) fn bubble(ui: &mut Ui, p: Palette, text: &str) -> egui::Response {
 }
 
 fn copy_image(path: &Path) -> Result<()> {
-    let image = image::open(path)?.to_rgba8();
+    copy_pixels(image::open(path)?.to_rgba8())
+}
+
+fn copy_pixels(image: image::RgbaImage) -> Result<()> {
     arboard::Clipboard::new()?.set_image(arboard::ImageData {
         width: image.width() as usize,
         height: image.height() as usize,
@@ -691,6 +694,56 @@ impl Desktop {
         response.context_menu(|ui| self.file_menu(ui, path));
     }
 
+    /// 이미지에 오른쪽 단추를 누르면 복사·저장 메뉴를 연다.
+    /// `file`이 있으면 그 파일을 그대로 저장하고, 없으면 `pixels`로 그린 그림을 PNG로 저장한다.
+    pub(super) fn image_menu(
+        &mut self,
+        response: &egui::Response,
+        name: &str,
+        file: Option<&Path>,
+        pixels: &dyn Fn() -> Result<image::RgbaImage>,
+    ) {
+        let mut chosen = None;
+        response.context_menu(|ui| {
+            ui.set_min_width(170.0);
+            if ui.button(tr("이미지 복사", "Copy image")).clicked() {
+                chosen = Some(true);
+                ui.close();
+            }
+            if ui.button(tr("다른 이름으로 저장", "Save as")).clicked() {
+                chosen = Some(false);
+                ui.close();
+            }
+        });
+        match chosen {
+            Some(true) => match pixels().and_then(copy_pixels) {
+                Ok(()) => self.notice(tr("이미지를 복사했습니다.", "Image copied.")),
+                Err(error) => self.error(trf!("이미지를 복사하지 못했습니다 · {error}", "Could not copy the image · {error}")),
+            },
+            Some(false) => {
+                let mut suggested = name.to_owned();
+                if file.is_none() && !suggested.to_lowercase().ends_with(".png") {
+                    suggested = format!("{}.png", Path::new(&suggested).file_stem().unwrap_or_default().to_string_lossy());
+                }
+                let Some(target) = rfd::FileDialog::new().set_title(tr("저장할 위치", "Save to")).set_file_name(suggested).save_file() else {
+                    return;
+                };
+                let result: Result<()> = match file {
+                    Some(path) => fs::copy(path, &target).map(|_| ()).map_err(Into::into),
+                    None => pixels().and_then(|image| {
+                        let target = if target.extension().is_none() { target.with_extension("png") } else { target.clone() };
+                        image.save(&target).map_err(Into::into)
+                    }),
+                };
+                match result {
+                    Ok(()) => self.notice(trf!("{}에 저장했습니다.", "Saved to {}.", target.display())),
+                    Err(error) => self.error(trf!("저장하지 못했습니다 · {error}", "Could not save · {error}")),
+                }
+            }
+            None => {}
+        }
+    }
+
     fn file_menu(&mut self, ui: &mut Ui, path: &Path) {
         ui.set_min_width(190.0);
         if ui.button(tr("오른쪽에서 미리보기", "Preview on the right")).clicked() {
@@ -789,8 +842,10 @@ impl Desktop {
 #[derive(Default)]
 pub(super) struct Updates {
     checked: Option<Instant>,
-    rx: Option<Receiver<Vec<agents::NewVersion>>>,
+    rx: Option<Receiver<(Vec<agents::NewVersion>, Option<ocm::update::Release>)>>,
     pub(super) found: Vec<agents::NewVersion>,
+    /// OCM 자신의 새 버전.
+    ocm: Option<ocm::update::Release>,
     job: Option<(String, Receiver<std::result::Result<String, String>>)>,
 }
 
@@ -805,6 +860,10 @@ impl Desktop {
                     let id = id.clone();
                     self.updates.job = None;
                     match result {
+                        Ok(version) if id == "ocm" => {
+                            self.updates.found.retain(|item| item.id != id);
+                            self.restart_after_update(ctx, &version);
+                        }
                         Ok(version) => {
                             self.updates.found.retain(|item| item.id != id);
                             self.reload_agents();
@@ -819,7 +878,16 @@ impl Desktop {
         }
         if let Some(rx) = &self.updates.rx {
             match rx.try_recv() {
-                Ok(found) => {
+                Ok((mut found, ocm)) => {
+                    if let Some(release) = &ocm {
+                        found.insert(0, agents::NewVersion {
+                            id: "ocm".into(),
+                            name: "OCM".into(),
+                            current: ocm::update::CURRENT.into(),
+                            latest: release.version.clone(),
+                        });
+                    }
+                    self.updates.ocm = ocm;
                     self.updates.found = found;
                     self.updates.rx = None;
                 }
@@ -837,10 +905,31 @@ impl Desktop {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send(agents.iter().filter_map(agents::new_version).collect());
+            let found = agents.iter().filter_map(agents::new_version).collect();
+            let _ = tx.send((found, ocm::update::check()));
             ctx.request_repaint();
         });
         self.updates.rx = Some(rx);
+    }
+
+    /// 새 OCM으로 바꿨으면 기록을 저장하고 새 OCM을 켠 뒤 이 창을 닫는다. 맥은 디스크 이미지를 연 것까지 한다.
+    fn restart_after_update(&mut self, ctx: &Context, version: &str) {
+        if cfg!(not(windows)) {
+            self.notice(trf!(
+                "OCM {version} 디스크 이미지를 열었습니다. OCM을 끄고, 새 OCM을 응용 프로그램 폴더로 옮긴 뒤 다시 켜 주세요.", "Opened the OCM {version} disk image. Quit OCM, move the new OCM into Applications, then open it again."
+            ));
+            return;
+        }
+        self.save();
+        let started = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe).env("OCM_AFTER_UPDATE", "1").spawn()
+        });
+        match started {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(error) => self.error(trf!(
+                "OCM {version}(으)로 바꿨지만 새로 켜지 못했습니다. 직접 다시 켜 주세요 · {error}", "Updated to OCM {version} but could not restart it. Open OCM again yourself · {error}"
+            )),
+        }
     }
 
     pub(super) fn update_rows(&self) -> usize {
@@ -877,6 +966,28 @@ impl Desktop {
         };
         if !self.runs.is_empty() {
             self.notice(tr("돌고 있는 작업이 모두 끝난 뒤에 업데이트해 주세요.", "Update after all running work finishes."));
+            return;
+        }
+        if item.id == "ocm" {
+            let Some(release) = self.updates.ocm.clone() else {
+                return;
+            };
+            let folder = self.location.data.join("updates");
+            let install = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let Some(install) = install else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            thread::spawn(move || {
+                let result = ocm::update::download(&release, &folder)
+                    .and_then(|setup| ocm::update::apply(&setup, &install))
+                    .map(|()| release.version.clone())
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+            self.updates.job = Some((item.id, rx));
             return;
         }
         let Some(agent) = self.agents.iter().find(|agent| agent.id == item.id).cloned() else {
@@ -958,6 +1069,7 @@ mod tests {
             rx,
             preview: Preview::default(),
             notes: None,
+            cut: None,
             steps: Vec::new(),
             ask: None,
             picks: Vec::new(),

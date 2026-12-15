@@ -14,6 +14,8 @@ use std::{cell::Cell, sync::Mutex};
 pub struct Duo {
     /// 사용자가 중간에 끼어들어 쓴 말. 다음 차례에 전달한다.
     pub notes: Arc<Mutex<Vec<String>>>,
+    /// 사용자가 "지금 보내기"를 누르면 켜진다. 지금 차례를 끊고 같은 AI가 그 말을 바로 받는다.
+    pub cut: Arc<AtomicBool>,
     pub claude_limits: Limits,
 }
 
@@ -371,6 +373,8 @@ Claude and Codex edit this file together.
 enum Turn {
     Answer(String, Option<String>),
     Halted(String),
+    /// 사용자가 지금 보내기로 끊었다.
+    Cut,
 }
 
 impl Job {
@@ -556,6 +560,7 @@ Always end the letter with this block.
         let mut author = now;
         let mut agreed: Option<&'static str> = None;
         let mut warned = false;
+        let mut cut_before = false;
 
         for turn in 1..=setting.turns.max(1) {
             if self.stop.load(Ordering::Acquire) {
@@ -609,11 +614,18 @@ Always end the letter with this block.
             let notes: Vec<String> = if single {
                 Vec::new()
             } else {
+                duo.cut.store(false, Ordering::Release);
                 duo.notes
                     .lock()
                     .map(|mut notes| notes.drain(..).collect())
                     .unwrap_or_default()
             };
+            if std::mem::take(&mut cut_before) && !single {
+                prompt.push_str(tr(
+                    "앞 차례는 사용자가 말을 바로 전하려고 중간에 끊었습니다. 하던 일을 이어서 하되, 아래 사용자의 말을 먼저 따르세요.\n\n",
+                    "Your previous turn was cut short so the user's note could reach you now. Carry on with what you were doing, but follow the note below first.\n\n",
+                ));
+            }
             for note in notes {
                 prompt.push_str(&trf!(
                     "사용자가 중간에 보낸 말입니다. 상대의 요청보다 먼저 따르고, 상대도 알 수 있게 편지에 옮겨 적으세요.\n{note}\n\n", "The user sent this in the middle of the work. Follow it before your partner's request, and copy it into your letter so your partner knows.\n{note}\n\n"
@@ -645,9 +657,18 @@ Always end the letter with this block.
                     label(author),
                 ));
             }
-            let answer = self.duo_turn(now, &kind, &rule, &prompt, single, &limits);
+            let answer = self.duo_turn(now, &kind, &rule, &prompt, single, &limits, &duo.cut);
             let (text, session) = match answer {
                 Ok(Turn::Answer(text, session)) => (text, session),
+                Ok(Turn::Cut) => {
+                    let _ = fs::remove_dir(&output);
+                    self.system(trf!(
+                        "사용자의 말을 지금 전달하려고 {}의 차례를 끊었습니다. 같은 AI가 이어서 받습니다.", "Cut {}'s turn to deliver your note now. The same AI picks it up.",
+                        label(now)
+                    ));
+                    cut_before = true;
+                    continue;
+                }
                 stopped => {
                     let _ = fs::remove_dir(&output);
                     let Turn::Halted(reason) = stopped? else {
@@ -811,6 +832,7 @@ Always end the letter with this block.
         prompt: &str,
         single: bool,
         limits: &Mutex<Limits>,
+        cut: &AtomicBool,
     ) -> Result<Turn> {
         self.step(now, &trf!("{} 중", "Working on: {}", task_name(kind)));
         let agent = self
@@ -845,6 +867,7 @@ Always end the letter with this block.
         let fresh = store::id();
         let started = Cell::new(None);
         let halt = AtomicBool::new(false);
+        let cutting = AtomicBool::new(false);
         let finished = AtomicBool::new(false);
         let reason = Mutex::new(None);
         let minutes = self.room.duo.minutes.max(1);
@@ -857,6 +880,12 @@ Always end the letter with this block.
                 while !finished.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(150));
                     if stop.load(Ordering::Acquire) {
+                        halt.store(true, Ordering::Release);
+                        return;
+                    }
+                    // 한 번만 쓰는 대화(그림·문구)는 끊지 않는다. 그 말은 다음 차례에 간다.
+                    if !single && cut.load(Ordering::Acquire) {
+                        cutting.store(true, Ordering::Release);
                         halt.store(true, Ordering::Release);
                         return;
                     }
@@ -924,6 +953,9 @@ Always end the letter with this block.
             } else if !single {
                 self.room.session_id = Some(id.clone());
             }
+        }
+        if cutting.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
+            return Ok(Turn::Cut);
         }
         match response {
             Ok(answer) => Ok(Turn::Answer(answer.text, session)),

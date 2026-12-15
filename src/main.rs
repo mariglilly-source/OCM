@@ -4,6 +4,13 @@ use ocm::tr;
 mod app;
 
 fn main() {
+    // 업데이트 뒤 다시 켠 것이면 옛 OCM이 기록을 저장하고 닫힐 때까지 잠깐 기다린다.
+    if std::env::var_os("OCM_AFTER_UPDATE").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    if let Some(folder) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)) {
+        ocm::update::clean(&folder);
+    }
     ocm::platform::prepare();
     let window = eframe::egui::ViewportBuilder::default();
     let window = if ocm::platform::NATIVE_TITLE {
