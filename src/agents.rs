@@ -633,8 +633,8 @@ fn read_pipe(
 /// 두 AI에게 알려 주는 도구 나누기.
 fn tools() -> &'static str {
     tr(
-        "각자 설치된 스킬과 플러그인을 쓸 수 있습니다. 크롬을 열어 웹 페이지를 보고 조작하는 일은 Claude가 claude-in-chrome 도구로 합니다. 첨부 영상, 유튜브·SNS 영상, 소리 분석은 Claude가 watch-video, youtube-transcriber 스킬로 먼저 하고, 안 되면 Codex에 맡깁니다.",
-        "Each of you can use the skills and plugins you have installed. Claude opens Chrome to view and operate web pages with the claude-in-chrome tools. For attached videos, YouTube or social videos and sound analysis, Claude tries the watch-video and youtube-transcriber skills first and hands the work to Codex if that fails.",
+        "각자 설치된 스킬과 플러그인을 쓸 수 있습니다. 크롬을 열어 웹 페이지를 보고 조작하는 일은 Claude가 claude-in-chrome 도구로 합니다. 첨부 영상, 유튜브·SNS 영상, 소리 분석은 Claude가 watch-video, youtube-transcriber 스킬로 먼저 하고, 안 되면 Codex에 맡깁니다. Claude는 OCM 안에서 화면·마우스·키보드를 다루는 Computer Use를 쓸 수 없습니다. 런처, 설치 프로그램, 게임 엔진 편집기처럼 화면에서 눌러야 하는 PC 프로그램 조작은 작업 종류 desktop으로 Codex에 맡기세요. Codex는 Codex 앱의 Computer Use로 화면을 보고 조작합니다. 맡길 때는 어느 프로그램에서 무엇을 눌러 어떤 결과를 얻어야 하는지 적습니다. 로그인, 결제, 약관 동의, 무언가를 지우거나 보내는 단추는 누르지 말고 사용자에게 물으세요.",
+        "Each of you can use the skills and plugins you have installed. Claude opens Chrome to view and operate web pages with the claude-in-chrome tools. For attached videos, YouTube or social videos and sound analysis, Claude tries the watch-video and youtube-transcriber skills first and hands the work to Codex if that fails. Claude cannot use computer use (screen, mouse and keyboard control) inside OCM. Hand work that needs clicking through PC programs on screen, such as launchers, installers or game engine editors, to Codex with the task kind desktop. Codex sees and operates the screen with the Codex app's computer use. When handing it over, say which program, what to click and what result is needed. Do not sign in, pay, accept terms, or press buttons that delete or send anything; ask the user instead.",
     )
 }
 

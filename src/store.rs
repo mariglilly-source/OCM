@@ -181,7 +181,7 @@ impl Default for DuoSettings {
 }
 
 /// 작업 종류: ID, 이름, 설명.
-pub fn tasks() -> [(&'static str, &'static str, &'static str); 7] {
+pub fn tasks() -> [(&'static str, &'static str, &'static str); 8] {
     [
     ("plan", tr("기획·설계", "Planning"), tr("목표 정리, 구조 잡기, 할 일 나누기", "Goals, structure, splitting up the work")),
     ("script", tr("대본·글 수정", "Script editing"), tr("대본, 시나리오, 원고", "Scripts, scenarios, manuscripts")),
@@ -189,6 +189,7 @@ pub fn tasks() -> [(&'static str, &'static str, &'static str); 7] {
     ("code", tr("코드 작성", "Coding"), tr("기능 구현, 버그 수정", "Building features, fixing bugs")),
     ("review", tr("검토·시험", "Review"), tr("상대가 한 일 확인, 시험 실행", "Checking the other AI's work, running tests")),
     ("image", tr("이미지 생성", "Images"), tr("그림, 아이콘, 시안", "Pictures, icons, drafts")),
+    ("desktop", tr("화면 조작", "Desktop control"), tr("런처, 설치 프로그램, 편집기처럼 화면에서 눌러야 하는 PC 프로그램 조작", "Operating PC programs through the screen, such as launchers, installers and editors")),
     ("other", tr("그 밖의 작업", "Other work"), tr("자료 정리, 파일 정리 등", "Organizing notes and files")),
     ]
 }
@@ -264,6 +265,9 @@ impl TaskRule {
     pub fn preset(kind: &str) -> Self {
         let (owner, level) = match kind {
             "image" | "copy" => ("codex", 0),
+            // Claude Code는 OCM처럼 프로그램이 실행할 때 Computer Use를 쓰지 못한다(맥의 대화 창 전용).
+            // Codex는 Codex 앱의 Computer Use를 빌려 쓰므로 화면 조작은 Codex가 맡는다.
+            "desktop" => ("codex", 1),
             "other" => ("both", 1),
             _ => ("both", 2),
         };

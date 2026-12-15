@@ -937,6 +937,14 @@ Always end the letter with this block.
 
 #[cfg(test)]
 mod tests {
+    /// Claude가 화면 조작을 다음 일로 적으면 Codex에게 간다. Claude는 OCM에서 Computer Use를 못 쓴다.
+    #[test]
+    fn desktop_control_goes_to_codex() {
+        let (_, next) = parse(&format!("런처에서 받아 주세요\n{START}\n{{\"next\":\"claude\",\"kind\":\"desktop\",\"status\":\"continue\"}}\n{END}"), "claude");
+        assert_eq!(next.kind, "desktop");
+        assert_eq!(task_rule(&store::TaskRules::new(), &next.kind).assign(&next.to), "codex");
+    }
+
     /// 캐시가 살아 있는 큰 대화에서는 조금 싼 모델로 내리지 않고, 훨씬 싼 모델이나 작은 대화는 바꾼다.
     #[test]
     fn a_model_switch_is_skipped_when_rereading_costs_more_than_it_saves() {
