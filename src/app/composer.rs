@@ -46,7 +46,7 @@ fn claude_label(model: Option<&str>) -> String {
 impl Desktop {
     pub(super) fn composer(&mut self, ctx: &Context, room: &Room, p: Palette) {
         let (user_height, max) = self.composer_bounds(ctx);
-        let busy = self.running.is_some();
+        let busy = self.busy(&room.id);
         let paste = media_view::paste_released(ctx);
         let mut hovering = false;
         if self.dialog.is_none() && self.markup.is_none() {
@@ -274,7 +274,7 @@ impl Desktop {
                             // 떠 있는 질문의 답으로 보냈다.
                         } else if self.duo_running(&room.id) {
                             self.pass_note(room);
-                        } else if self.running.is_some() {
+                        } else if self.busy(&room.id) {
                             self.queue_draft(room);
                         } else {
                             self.send_draft(ctx, room);
@@ -502,20 +502,17 @@ impl Desktop {
                         .attachments
                         .get(&room.id)
                         .is_some_and(|files| !files.is_empty());
-                let here = self
-                    .running
-                    .as_ref()
-                    .is_some_and(|runner| runner.room_id == room.id);
+                let here = self.busy(&room.id);
                 if here {
                     if icon_button(ui, p, Icon::Stop, tr("작업 중지", "Stop"), [34.0, 32.0], true).clicked() {
-                        if let Some(running) = &self.running {
+                        if let Some(running) = self.run_in(&room.id) {
                             running.stop.store(true, Ordering::Release);
                         }
                         self.queue_paused = true;
                     }
                 }
                 if !here || has_input {
-                    let queue = self.running.is_some();
+                    let queue = here;
                     let note = self.duo_running(&room.id);
                     let response = ui
                         .add_enabled(

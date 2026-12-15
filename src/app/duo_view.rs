@@ -348,9 +348,7 @@ impl Desktop {
 
     /// 이 방에서 공동 개발이 돌고 있으면 true.
     pub(super) fn duo_running(&self, room: &str) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|running| running.room_id == room && running.notes.is_some())
+        self.run_in(room).is_some_and(|running| running.notes.is_some())
     }
 
     /// 실행 중인 공동 개발에 사용자의 말을 건넨다. 다음 차례의 AI가 받는다.
@@ -378,8 +376,7 @@ impl Desktop {
             }
         }
         if let Some(mut notes) = self
-            .running
-            .as_ref()
+            .run_in(&room.id)
             .and_then(|running| running.notes.as_ref())
             .and_then(|notes| notes.lock().ok())
         {
@@ -393,9 +390,7 @@ impl Desktop {
 
     /// 아직 AI가 받지 않은 말. 채팅 맨 아래에 보여 준다.
     pub(super) fn waiting_notes(&self, room: &str) -> Vec<String> {
-        self.running
-            .as_ref()
-            .filter(|running| running.room_id == room)
+        self.run_in(room)
             .and_then(|running| running.notes.as_ref())
             .and_then(|notes| notes.lock().ok().map(|notes| notes.clone()))
             .unwrap_or_default()

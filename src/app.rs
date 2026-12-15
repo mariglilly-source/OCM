@@ -366,7 +366,8 @@ pub struct Desktop {
     message: Option<(String, bool)>,
     drafts: HashMap<String, String>,
     draft: String,
-    running: Option<Running>,
+    /// 방마다 하나씩, 동시에 돌고 있는 작업.
+    runs: Vec<Running>,
     jump: Option<String>,
     last_bridge: Instant,
     suggestions: (String, Vec<(String, String, String)>),
@@ -449,7 +450,7 @@ impl Desktop {
             message: error.map(|error| (error, true)),
             drafts: HashMap::new(),
             draft: String::new(),
-            running: None,
+            runs: Vec::new(),
             jump: None,
             last_bridge: Instant::now(),
             suggestions: Default::default(),
@@ -527,7 +528,7 @@ impl Desktop {
                     }),
                     _ => None,
                 };
-                result.running = Some(Running {
+                result.runs.push(Running {
                     room_id: room,
                     id: "show".into(),
                     stop: Arc::new(AtomicBool::new(false)),
@@ -572,9 +573,13 @@ impl Desktop {
         self.state.rooms.iter_mut().find(|room| room.id == id)
     }
     fn busy(&self, id: &str) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|running| running.room_id == id)
+        self.run_in(id).is_some()
+    }
+    fn run_in(&self, room: &str) -> Option<&Running> {
+        self.runs.iter().find(|running| running.room_id == room)
+    }
+    fn run_in_mut(&mut self, room: &str) -> Option<&mut Running> {
+        self.runs.iter_mut().find(|running| running.room_id == room)
     }
     fn error(&mut self, error: impl std::fmt::Display) {
         self.message = Some((error.to_string(), true));
@@ -887,7 +892,7 @@ impl Desktop {
     }
     /// 새 방의 세션을 두 데스크톱 앱에 만든다. 다른 작업 중이면 첫 요청 때 연결된다.
     fn make_app_sessions(&mut self, id: &str) {
-        if self.running.is_some() || cfg!(test) {
+        if self.busy(id) || cfg!(test) {
             return;
         }
         let Some(room) = self.find(id).filter(|room| room.mode == "live").cloned() else {
@@ -922,7 +927,7 @@ impl Desktop {
             setup: true,
         };
         thread::spawn(move || job.execute());
-        self.running = Some(Running {
+        self.runs.push(Running {
             room_id: id.into(),
             id: run,
             stop,
@@ -951,12 +956,13 @@ impl Desktop {
         }
     }
     fn fork(&mut self, id: &str) -> Result<()> {
-        if self.busy(id) {
-            return Err(tr("작업을 마치거나 중지한 뒤 포크해 주세요.", "Finish or stop the current work before forking.").into());
-        }
+        // 작업 중인 방도 포크할 수 있다. 그때는 아직 쓰이고 있는 Claude 세션을 복사하지 않고,
+        // 지금까지 끝난 OCM 기록을 새 세션의 문맥으로 넘긴다.
+        let busy = self.busy(id);
         let source = self.find(id).ok_or(tr("채팅방을 찾을 수 없습니다.", "Chat not found."))?;
         let mut branch = store::branch_shell(source, None)?;
-        if source.session_id.is_some() {
+        branch.recipient = source.recipient.clone();
+        if source.session_id.is_some() && !busy {
             let _ = context::fork_native(source, &mut branch);
         }
         let replay = branch.fork_replays_history;
@@ -1170,8 +1176,8 @@ impl Desktop {
     }
     /// `attachments`가 None이면 입력창에 붙인 첨부를 보내고, 성공하면 입력창 첨부를 비운다.
     fn send(&mut self, request: BridgeRequest, attachments: Option<Vec<Attachment>>) -> Result<()> {
-        if self.running.is_some() {
-            return Err(tr("진행 중인 작업을 마치거나 중지한 뒤 다시 보내 주세요.", "Finish or stop the current work, then send again.").into());
+        if self.busy(&request.room_id) {
+            return Err(tr("이 방의 작업을 마치거나 중지한 뒤 다시 보내 주세요.", "Finish or stop the work in this chat, then send again.").into());
         }
         let use_draft_attachments = attachments.is_none();
         let owned = attachments.unwrap_or_else(|| {
@@ -1291,8 +1297,14 @@ impl Desktop {
             duo,
             setup: false,
         };
+        let shared = self.runs.iter().any(|running| {
+            self.find(&running.room_id).is_some_and(|other| other.cwd == job.room.cwd)
+        });
+        if shared {
+            self.notice(tr("같은 폴더에서 다른 방도 일하고 있습니다. 같은 파일을 고치면 서로 덮어쓸 수 있으니, 맡은 파일을 나눠 주세요.", "Another chat is working in the same folder. If both edit the same file, one can overwrite the other, so split the files between them."));
+        }
         thread::spawn(move || job.execute());
-        self.running = Some(Running {
+        self.runs.push(Running {
             room_id,
             id: request.id,
             stop,
@@ -1330,19 +1342,24 @@ impl Desktop {
             return;
         };
         let item = self.queue.remove(index);
+        let room = item.room_id.clone();
         self.queue.insert(0, item);
         self.queue_paused = false;
-        if let Some(running) = &self.running {
+        if let Some(running) = self.run_in(&room) {
             running.stop.store(true, Ordering::Release);
         }
     }
 
     /// 작업이 없을 때 대기열 맨 앞 항목을 보낸다.
     fn dispatch_queue(&mut self, ctx: &Context) {
-        if self.running.is_some() || self.queue_paused || self.closing || self.queue.is_empty() {
+        if self.queue_paused || self.closing {
             return;
         }
-        let item = self.queue.remove(0);
+        // 방마다 따로 돈다. 일이 없는 방의 첫 요청을 보낸다.
+        let Some(index) = self.queue.iter().position(|item| !self.busy(&item.room_id)) else {
+            return;
+        };
+        let item = self.queue.remove(index);
         let Some(room) = self
             .find(&item.room_id)
             .filter(|room| room.deleted_at.is_none())
@@ -1448,23 +1465,23 @@ impl Desktop {
             }
         }
         let mut updates = Vec::new();
-        let mut disconnected = false;
-        if let Some(running) = self.running.as_ref() {
+        let mut lost = Vec::new();
+        for running in &self.runs {
             loop {
                 match running.rx.try_recv() {
-                    Ok(update) => updates.push(update),
+                    Ok(update) => updates.push((running.room_id.clone(), update)),
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
+                        lost.push(running.room_id.clone());
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
         }
-        for update in updates {
+        for (room_id, update) in updates {
             match update {
                 Event::Preview { agent, label, text } => {
-                    if let Some(running) = &mut self.running {
+                    if let Some(running) = self.run_in_mut(&room_id) {
                         running.preview = Preview { agent, label, text };
                     }
                 }
@@ -1472,18 +1489,18 @@ impl Desktop {
                     if let Some(slot) = self.find_mut(&room.id) {
                         slot.update(*room);
                     }
-                    if let Some(running) = &mut self.running {
+                    if let Some(running) = self.run_in_mut(&room_id) {
                         running.steps.clear();
                     }
                     self.save();
                 }
                 Event::Step(step) => {
-                    if let Some(running) = &mut self.running {
+                    if let Some(running) = self.run_in_mut(&room_id) {
                         running.steps.push(step);
                     }
                 }
                 Event::Ask(ask) => {
-                    if let Some(running) = &mut self.running {
+                    if let Some(running) = self.run_in_mut(&room_id) {
                         running.picks.clear();
                         running.ask = Some(ask);
                     }
@@ -1504,25 +1521,27 @@ impl Desktop {
                     self.refresh_usage();
                     self.keep_notes(&id);
                     self.link_claude_app(&id);
-                    self.running = None;
+                    self.runs.retain(|running| running.room_id != room_id);
                     self.suggestions = Default::default();
                     self.save();
                 }
             }
         }
-        if disconnected {
-            if let Some(running) = self.running.take() {
-                if let Some(room) = self.find_mut(&running.room_id) {
-                    room.finish(running.id, "failed");
-                    room.messages
-                        .push(Message::new("system", tr("작업 실행이 중단되었습니다.", "The work was interrupted.")));
-                }
-                self.save();
+        for room_id in lost {
+            let Some(index) = self.runs.iter().position(|running| running.room_id == room_id) else {
+                continue;
+            };
+            let running = self.runs.remove(index);
+            if let Some(room) = self.find_mut(&running.room_id) {
+                room.finish(running.id, "failed");
+                room.messages
+                    .push(Message::new("system", tr("작업 실행이 중단되었습니다.", "The work was interrupted.")));
             }
+            self.save();
         }
     }
     fn poll_bridge(&mut self) {
-        if self.running.is_some() || self.last_bridge.elapsed() < Duration::from_millis(330) {
+        if self.last_bridge.elapsed() < Duration::from_millis(330) {
             return;
         }
         self.last_bridge = Instant::now();
@@ -1546,6 +1565,10 @@ impl Desktop {
             }
             let id = request.id.clone();
             let room = request.room_id.clone();
+            if self.busy(&room) {
+                // 이 방이 일을 마치면 다시 읽는다.
+                continue;
+            }
             let processed = self.find(&room).is_some_and(|room| {
                 room.completed_runs.iter().any(|run| run.id == id)
                     || room.run.as_ref().is_some_and(|run| run.id == id)
@@ -2195,7 +2218,7 @@ impl Desktop {
                         }
                         ui.add_space(if system { 10.0 } else { 20.0 });
                     }
-                    if let Some(running) = self.running.as_ref().filter(|running| running.room_id == room.id) {
+                    if let Some(running) = self.run_in(&room.id) {
                         let agent = if running.preview.agent.is_empty() { "claude".to_owned() } else { running.preview.agent.clone() };
                         let label = if running.preview.label.is_empty() { tr("작업 중", "Working").to_owned() } else { running.preview.label.clone() };
                         let text = running.preview.text.clone();
@@ -2947,10 +2970,10 @@ impl eframe::App for Desktop {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.closing = true;
         let until = Instant::now() + Duration::from_secs(5);
-        while let Some(running) = &self.running
-            && Instant::now() < until
-        {
-            running.stop.store(true, Ordering::Release);
+        while !self.runs.is_empty() && Instant::now() < until {
+            for running in &self.runs {
+                running.stop.store(true, Ordering::Release);
+            }
             thread::sleep(Duration::from_millis(50));
             self.poll();
         }
@@ -2964,13 +2987,15 @@ impl eframe::App for Desktop {
         self.poll_previews(ctx);
         self.poll_updates(ctx);
         if ctx.input(|input| input.viewport().close_requested()) {
-            if let Some(running) = &self.running {
-                running.stop.store(true, Ordering::Release);
+            if !self.runs.is_empty() {
+                for running in &self.runs {
+                    running.stop.store(true, Ordering::Release);
+                }
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
-        if self.closing && self.running.is_none() {
+        if self.closing && self.runs.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -2991,7 +3016,7 @@ impl eframe::App for Desktop {
         if !ocm::platform::NATIVE_TITLE {
             ocm::brand::round_window(ctx, line);
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.running.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(if !self.runs.is_empty() {
             65
         } else {
             360
@@ -3414,6 +3439,48 @@ mod layout_tests {
         ocm::lang::set_for_thread(None);
     }
 
+    /// 두 방이 동시에 일하고, 일하는 방을 포크해 그 포크에서도 바로 보낼 수 있다.
+    #[test]
+    fn chats_work_in_parallel_and_a_busy_chat_can_be_forked() {
+        ocm::lang::set_for_thread(Some(false));
+        let (_ctx, mut app) = app_with_long_room();
+        let mut rooms = Vec::new();
+        for title in ["첫째", "둘째"] {
+            let mut room = Room::new(title.into(), app.location.root.clone());
+            room.mode = "demo".into();
+            rooms.push(room.id.clone());
+            app.state.rooms.insert(0, room);
+        }
+        let send = |app: &mut Desktop, room: &str, text: &str| {
+            app.send(
+                BridgeRequest { id: store::id(), room_id: room.into(), text: text.into(), source: None },
+                Some(Vec::new()),
+            )
+        };
+        send(&mut app, &rooms[0], "하나").unwrap();
+        send(&mut app, &rooms[1], "둘").unwrap();
+        assert!(app.busy(&rooms[0]) && app.busy(&rooms[1]));
+        // 같은 방에는 끝나기 전에 또 보낼 수 없다.
+        assert!(send(&mut app, &rooms[0], "또").is_err());
+        app.fork(&rooms[0]).unwrap();
+        let fork = app.state.selected_room.clone().unwrap();
+        assert_ne!(fork, rooms[0]);
+        send(&mut app, &fork, "포크에서").unwrap();
+        assert_eq!(app.runs.len(), 3);
+        let until = Instant::now() + Duration::from_secs(20);
+        while !app.runs.is_empty() && Instant::now() < until {
+            app.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.runs.is_empty());
+        for id in rooms.iter().chain([&fork]) {
+            let room = app.find(id).unwrap();
+            assert_eq!(room.completed_runs.last().map(|run| run.status.as_str()), Some("completed"), "{}", room.title);
+            assert!(room.messages.iter().any(|message| message.from == "claude"));
+        }
+        ocm::lang::set_for_thread(None);
+    }
+
     /// 영어로 켜면 앱이 그리는 글에 한글이 하나도 없어야 한다.
     #[test]
     fn english_screens_have_no_korean() {
@@ -3673,7 +3740,7 @@ mod layout_tests {
         let room = app.room().unwrap().clone();
         let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (_tx, rx) = mpsc::channel();
-        app.running = Some(Running {
+        app.runs.push(Running {
             room_id: room.id.clone(),
             id: "run".into(),
             stop: Arc::new(AtomicBool::new(false)),

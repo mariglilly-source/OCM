@@ -230,8 +230,8 @@ fn copy_image(path: &Path) -> Result<()> {
 
 impl Desktop {
     pub(super) fn status(&self, room: &Room) -> Status {
-        match &self.running {
-            Some(running) if running.room_id == room.id => {
+        match self.run_in(&room.id) {
+            Some(running) => {
                 if running.ask.is_some() { Status::Waiting } else { Status::Working }
             }
             _ if room.unread => Status::Done,
@@ -263,8 +263,8 @@ impl Desktop {
         ocm::brand::starlight(&painter, area, star, 0.8);
     }
 
-    pub(super) fn answer(&mut self, answer: Answer) {
-        if let Some(running) = &mut self.running {
+    pub(super) fn answer(&mut self, room: &str, answer: Answer) {
+        if let Some(running) = self.run_in_mut(room) {
             if let Some(ask) = running.ask.take() {
                 let _ = ask.reply.send(answer);
             }
@@ -275,9 +275,7 @@ impl Desktop {
     /// 선택지가 있는 질문이 떠 있으면, 입력창에 적은 글을 그 답으로 보낸다.
     pub(super) fn answer_with_draft(&mut self, room: &Room) -> bool {
         let Some(count) = self
-            .running
-            .as_ref()
-            .filter(|running| running.room_id == room.id)
+            .run_in(&room.id)
             .and_then(|running| running.ask.as_ref())
             .map(|ask| ask.questions.len())
             .filter(|count| *count > 0)
@@ -289,13 +287,13 @@ impl Desktop {
             return false;
         }
         self.draft.clear();
-        self.answer(Answer::Answers(vec![text; count]));
+        self.answer(&room.id, Answer::Answers(vec![text; count]));
         true
     }
 
     /// 승인 요청이나 질문을 선택 버튼과 함께 보여 준다.
     pub(super) fn ask_card(&mut self, ui: &mut Ui, room: &Room, p: Palette) {
-        let Some(running) = self.running.as_mut().filter(|running| running.room_id == room.id) else {
+        let Some(running) = self.run_in_mut(&room.id) else {
             return;
         };
         let Running { ask: Some(ask), picks, .. } = running else {
@@ -401,7 +399,7 @@ impl Desktop {
                 ui.label(RichText::new(tr("다른 답은 아래 입력창에 적어 보내면 됩니다", "For a different answer, type it in the box below")).size(11.5).color(p.muted));
             });
         if let Some(answer) = answer {
-            self.answer(answer);
+            self.answer(&room.id, answer);
         }
     }
 
@@ -751,8 +749,8 @@ impl Desktop {
         let Some(item) = start else {
             return;
         };
-        if self.running.is_some() {
-            self.notice(tr("지금 하는 작업이 끝난 뒤에 업데이트해 주세요.", "Update after the current work finishes."));
+        if !self.runs.is_empty() {
+            self.notice(tr("돌고 있는 작업이 모두 끝난 뒤에 업데이트해 주세요.", "Update after all running work finishes."));
             return;
         }
         let Some(agent) = self.agents.iter().find(|agent| agent.id == item.id).cloned() else {
@@ -817,7 +815,7 @@ mod tests {
         room.unread = true;
         assert_eq!(app.status(&room), Status::Done);
         let (_tx, rx) = mpsc::channel();
-        app.running = Some(Running {
+        app.runs.push(Running {
             room_id: room.id.clone(),
             id: "run".into(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -830,7 +828,7 @@ mod tests {
         });
         assert_eq!(app.status(&room), Status::Working);
         let (reply, answers) = mpsc::channel();
-        app.running.as_mut().unwrap().ask = Some(agents::Ask {
+        app.runs[0].ask = Some(agents::Ask {
             agent: "claude".into(),
             title: String::new(),
             detail: String::new(),

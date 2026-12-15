@@ -62,6 +62,7 @@ To sign in to Claude, open **Settings → Connection settings → Sign in to Cla
 - **You choose who receives your message.** Click the name in the input box to send to Claude or Codex. In joint development the chosen AI starts, and when an AI asks you something, your answer goes back to that AI.
 - **In a normal chat, Claude leads.** It can hand up to four tasks per request to Codex. Each handoff starts a new Codex session.
 - **Finished sessions are put away.** Codex sessions opened for one task are archived in Codex once the result is in the chat, so they leave the Codex app's list. They are not deleted. Claude keeps no record of one-task conversations. Deleting a chat in OCM for good also deletes its Codex sessions.
+- **Chats run in parallel.** Each chat runs its own work, so you can fork a chat, even while it is working, and give the fork a different job. A fork uses the same folder, so split the files between them. Every chat that runs uses your plan at the same time.
 - **The CLIs may do more on their own.** Claude Code can start its own sub-agents while it works. OCM's model table does not control those.
 
 A joint run stops when both AIs agree the work is done and your check command succeeds, or when it reaches the turn limit (20), the time limit for one turn (120 minutes) or your usage floor. It also stops when an AI needs your decision, when an error occurs or when a plan runs out. OCM does not resume by itself after a limit resets; send the next instruction to continue.
