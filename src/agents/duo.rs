@@ -66,6 +66,73 @@ const COMPACT: u64 = 200_000;
 /// 두 회사 모두 저장된 대화를 길어야 한 시간쯤 지니고 있다.
 const CACHE_MINUTES: i64 = 55;
 
+/// Claude 모델의 백만 토큰당 API 가격: (기본 입력, 캐시 읽기, 출력). 2026년 12월 공개 가격.
+fn price(model: &str) -> Option<(f64, f64, f64)> {
+    Some(match model {
+        "claude-fable-5-2" => (8.0, 0.20, 40.0),
+        "claude-opus-5-5" => (4.0, 0.20, 20.0),
+        "claude-sonnet-5-5" => (2.0, 0.10, 10.0),
+        "claude-haiku-5-5" => (0.10, 0.01, 0.50),
+        _ => return None,
+    })
+}
+
+/// 추론 수준에 따른 출력량의 대략적인 배수(높음 = 1).
+fn effort_output(effort: Option<&str>) -> f64 {
+    match effort {
+        Some("minimal" | "low") => 0.5,
+        Some("medium") => 0.75,
+        Some("xhigh") => 1.5,
+        Some("max" | "ultra") => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// 호출 한 번의 평균 출력(이 PC의 Claude 기록에서 잰 값, 토큰).
+const CALL_OUTPUT: f64 = 1_000.0;
+/// 지난 차례 기록이 없을 때 가정하는 한 차례의 호출 수.
+const DEFAULT_CALLS: f64 = 8.0;
+
+/// 이어 쓰는 대화에서 모델이나 추론 수준을 바꾸면 캐시를 버리고 대화를 새로 읽어야 한다.
+/// 더 싼 쪽으로 바꿔 아끼는 값이 그 비용보다 작으면 바로 앞의 설정을 그대로 쓴다.
+/// AI에게 묻지 않고 가격과 대화 크기로만 계산하므로 사용량이 들지 않는다.
+/// 가격을 아는 Claude만 판단하고, 더 좋은 모델로 올리는 것은 품질을 위한 것이라 막지 않는다.
+fn keep_previous(room: &store::Room, agent: &str, planned: &store::TaskModel, now: chrono::DateTime<chrono::Utc>) -> Option<store::TaskModel> {
+    if agent != "claude" {
+        return None;
+    }
+    let main = |message: &&Message| {
+        message.from == agent
+            && message.work.as_deref().is_some_and(|work| {
+                !["image", "copy"].iter().any(|kind| work.split(" · ").next() == Some(task_name(kind)))
+            })
+    };
+    let last = room.messages.iter().rev().find(main)?;
+    let mut parts = last.work.as_deref()?.split(" · ").skip(1);
+    let model = parts.next()?.to_owned();
+    let effort = parts.next().map(str::to_owned);
+    let previous = store::TaskModel { model: Some(model.clone()), effort: effort.clone() };
+    if &previous == planned {
+        return None;
+    }
+    let (old, new) = (price(&model)?, price(planned.model.as_deref()?)?);
+    let (old_out, new_out) = (effort_output(effort.as_deref()), effort_output(planned.effort.as_deref()));
+    if new.0 > old.0 || (new.0 == old.0 && new_out > old_out) {
+        return None;
+    }
+    if !cached(room, agent, Some(&model), now) {
+        return None;
+    }
+    let size = room.context.get(agent)?[0] as f64;
+    // 지난 차례들의 도구 사용 횟수로 이번 차례의 호출 수를 어림한다.
+    let recent: Vec<f64> = room.messages.iter().rev().filter(main).take(5).map(|message| message.steps.len() as f64 + 1.0).collect();
+    let calls = if recent.is_empty() { DEFAULT_CALLS } else { recent.iter().sum::<f64>() / recent.len() as f64 };
+    // 1시간 캐시에 처음 쓰는 값은 기본 입력의 2배다.
+    let switch = size * new.0 * 2.0 / 1e6;
+    let saved = size * (old.1 - new.1) / 1e6 + CALL_OUTPUT * (old.2 * old_out - new.2 * new_out) / 1e6;
+    (switch > saved * calls).then_some(previous)
+}
+
 /// 이 AI가 바로 앞에 쓴 모델과 때를 보아, 저장된 대화를 다시 쓸 수 있는지 가늠한다.
 fn cached(room: &store::Room, agent: &str, model: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
     const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
@@ -499,7 +566,17 @@ Always end the letter with this block.
                 return Ok(());
             }
             let single = one_shot(&kind);
-            let rule = task_rule(&self.tasks, &kind);
+            let mut rule = task_rule(&self.tasks, &kind);
+            if !single
+                && let Some(keep) = keep_previous(&self.room, now, rule.model(now), chrono::Utc::now())
+            {
+                self.system(trf!(
+                    "모델을 바꾸면 대화({}천 토큰)를 새로 읽는 비용이 아끼는 값보다 커서, 이번 차례도 {}를 그대로 씁니다.", "Switching models would cost more to reread the conversation ({}k tokens) than it saves, so this turn keeps {}.",
+                    self.room.context.get(now).map_or(0, |size| size[0]) / 1000,
+                    [keep.model.as_deref(), keep.effort.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                ));
+                rule.claude = keep;
+            }
             let mut prompt = String::new();
             let renewed = !single && self.renew(now, rule.model(now).model.as_deref());
             if renewed {
@@ -860,6 +937,38 @@ Always end the letter with this block.
 
 #[cfg(test)]
 mod tests {
+    /// 캐시가 살아 있는 큰 대화에서는 조금 싼 모델로 내리지 않고, 훨씬 싼 모델이나 작은 대화는 바꾼다.
+    #[test]
+    fn a_model_switch_is_skipped_when_rereading_costs_more_than_it_saves() {
+        let now = chrono::Utc::now();
+        let mut room = store::Room::default();
+        let mut message = Message::new("claude", "끝");
+        message.time = (now - chrono::Duration::minutes(10)).to_rfc3339();
+        message.work = Some(format!("{} · claude-opus-5-5 · high", task_name("plan")));
+        message.steps = vec![String::new(); 7];
+        room.messages.push(message);
+        room.context.insert("claude".into(), [100_000, 1_000_000]);
+        let pick = |model: &str, effort: &str| store::TaskModel { model: Some(model.into()), effort: Some(effort.into()) };
+        let opus = pick("claude-opus-5-5", "high");
+        // Sonnet: 다시 읽는 데 $0.40, 8번 호출로 아끼는 값은 $0.16 → 그대로 Opus.
+        assert!(keep_previous(&room, "claude", &pick("claude-sonnet-5-5", "high"), now) == Some(opus.clone()));
+        // 같은 모델에서 추론 수준만 낮춰도 캐시가 깨진다 → 그대로.
+        assert!(keep_previous(&room, "claude", &pick("claude-opus-5-5", "low"), now) == Some(opus.clone()));
+        // Haiku: 다시 읽는 값이 아주 싸서 바꾸는 편이 이득.
+        assert!(keep_previous(&room, "claude", &pick("claude-haiku-5-5", "high"), now).is_none());
+        // 더 좋은 모델로 올리는 것은 막지 않는다.
+        assert!(keep_previous(&room, "claude", &pick("claude-fable-5-2", "high"), now).is_none());
+        // Codex는 가격을 몰라 판단하지 않는다.
+        assert!(keep_previous(&room, "codex", &pick("gpt-x", "low"), now).is_none());
+        // 대화가 작으면 다시 읽어도 싸다.
+        room.context.insert("claude".into(), [10_000, 1_000_000]);
+        assert!(keep_previous(&room, "claude", &pick("claude-sonnet-5-5", "high"), now).is_none());
+        // 캐시가 이미 식었으면 지킬 것이 없다.
+        room.context.insert("claude".into(), [100_000, 1_000_000]);
+        room.messages[0].time = (now - chrono::Duration::hours(2)).to_rfc3339();
+        assert!(keep_previous(&room, "claude", &pick("claude-sonnet-5-5", "high"), now).is_none());
+    }
+
     use super::*;
     use crate::usage::Window;
 

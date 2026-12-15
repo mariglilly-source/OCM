@@ -74,7 +74,7 @@ OCM is free, but everything the AIs do counts against your own Claude and ChatGP
 - every step sends the conversation so far again. The CLIs reuse most of it from cache, which costs less but is not free, and OCM limits how long it can grow;
 - two AIs read the same files and check each other's work, and both must confirm the end;
 - planning, coding and review start on the **Best** quality, which uses the largest models;
-- changing models inside one conversation usually means the new model cannot reuse the cached part and has to read it again.
+- changing models inside one conversation usually means the new model cannot reuse the cached part and has to read it again. Before each Claude turn OCM compares that reread with what the cheaper model would save, using the public API prices and the size of the conversation. If switching costs more, it keeps the previous model and says so in the chat. This is plain arithmetic in OCM and uses no AI. Moving up to a better model is never held back, and Codex is not checked because its prices are not built in.
 
 To keep it under control:
 
