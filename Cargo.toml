@@ -1,6 +1,6 @@
 [package]
 name = "ocm"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Open Collaboration Manager: Claude Code and Codex in one chat on Windows and macOS"
