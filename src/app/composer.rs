@@ -162,7 +162,7 @@ impl Desktop {
                             } else if busy {
                                 tr("작업 중에도 다음 요청을 적어 두면 끝난 뒤 이어서 보냅니다", "You can write the next request now; it is sent when this work ends").into()
                             } else {
-                                trf!("{}에게 작업을 요청하세요", "Ask {} to do something", room.name("claude"))
+                                trf!("{}에게 작업을 요청하세요", "Ask {} to do something", room.name(room.recipient()))
                             };
                             let mut area = ScrollArea::vertical()
                                 .id_salt("draft-scroll")
@@ -375,23 +375,59 @@ impl Desktop {
         let mut send = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            let name = room.name("claude");
-            avatar(ui, p, "claude", name, 23.0);
+            let to = room.recipient();
+            let name = room.name(to);
+            let codex_ready = self
+                .agents
+                .iter()
+                .any(|agent| agent.id == "codex" && agent.executable.is_some());
+            avatar(ui, p, to, name, 23.0);
             let recipient = trf!("{name}에게", "To {name}");
+            let accent = p.agent(to).accent;
             let text_width = ui
                 .painter()
-                .layout_no_wrap(
-                    recipient.clone(),
-                    egui::FontId::proportional(12.0),
-                    p.claude.accent,
-                )
+                .layout_no_wrap(recipient.clone(), egui::FontId::proportional(12.0), accent)
                 .size()
                 .x;
-            let width = (text_width + 2.0).min((ui.available_width() - 330.0).clamp(30.0, 96.0));
-            let (name_rect, response) =
-                ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
-            response.on_hover_text(trf!("{name}에게 작업 요청", "Request work from {name}"));
-            workspace::single_line(ui, name_rect, &recipient, 12.0, p.claude.accent);
+            let arrow = if codex_ready { 12.0 } else { 0.0 };
+            let width = (text_width + 2.0 + arrow).min((ui.available_width() - 330.0).clamp(30.0, 110.0));
+            let sense = if codex_ready { egui::Sense::click() } else { egui::Sense::hover() };
+            let (name_rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), sense);
+            let text_rect = egui::Rect::from_min_max(name_rect.min, egui::pos2(name_rect.right() - arrow, name_rect.bottom()));
+            workspace::single_line(ui, text_rect, &recipient, 12.0, accent);
+            if codex_ready {
+                let center = egui::pos2(name_rect.right() - 5.0, name_rect.center().y);
+                let ink = if response.hovered() { p.ink } else { p.muted };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![center + egui::vec2(-3.5, -2.0), center + egui::vec2(3.5, -2.0), center + egui::vec2(0.0, 2.5)],
+                    ink,
+                    egui::Stroke::NONE,
+                ));
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+            let response = response.on_hover_text(if codex_ready {
+                tr("눌러서 받는 사람 바꾸기", "Click to change who receives it")
+            } else {
+                tr("Codex CLI를 연결하면 Codex에게도 보낼 수 있습니다", "Connect the Codex CLI to send to Codex too")
+            });
+            let mut pick = None;
+            egui::Popup::menu(&response).gap(5.0).show(|ui| {
+                for agent in ["claude", "codex"] {
+                    if ui.selectable_label(to == agent, trf!("{}에게", "To {}", room.name(agent))).clicked() {
+                        pick = Some(agent);
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(agent) = pick.filter(|agent| *agent != to) {
+                if let Some(slot) = self.find_mut(&room.id) {
+                    slot.recipient = agent.into();
+                }
+                self.save();
+                self.focus_composer = true;
+            }
             ui.add_space(6.0);
             let attach = icon_button(ui, p, Icon::Attach, tr("첨부", "Attach"), [30.0, 30.0], false);
             egui::Popup::menu(&attach).gap(5.0).show(|ui| {

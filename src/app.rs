@@ -1203,6 +1203,14 @@ impl Desktop {
             {
                 return Err(tr("연결 설정에서 Claude Code CLI를 지정해 주세요.", "Set the Claude Code CLI under Connection settings.").into());
             }
+            let codex = room.recipient() == "codex" || room.duo.on;
+            if codex && cfg!(windows) && ocm::is_drive_root(&room.cwd) {
+                return Err(trf!(
+                    "작업 폴더가 드라이브 전체({})라 Codex가 명령을 실행할 수 없습니다. 채팅방 설정에서 프로젝트 폴더를 작업 폴더로 골라 주세요.", "The working folder is a whole drive ({}), so Codex cannot run commands. Choose the project folder as the working folder in the chat settings.",
+                    room.cwd.display()
+                )
+                .into());
+            }
             if self.login_process.is_some() && self.auth != "ready" {
                 return Err(
                     tr("열려 있는 터미널에서 Claude Code 로그인을 마친 뒤 다시 보내 주세요.", "Finish signing in to Claude Code in the open terminal, then send again.").into(),
@@ -1214,6 +1222,9 @@ impl Desktop {
             room.title = shorten(raw.lines().next().unwrap_or(raw), 36);
         }
         let mut user = Message::new("user", raw);
+        if room.mode == "live" && room.recipient() == "codex" {
+            user.to = Some("codex".into());
+        }
         user.refs = compiled.refs.clone();
         user.run_id = Some(request.id.clone());
         user.source = request
@@ -1243,7 +1254,7 @@ impl Desktop {
         room.run = Some(Run {
             id: request.id.clone(),
             status: "running".into(),
-            agent: Some("claude".into()),
+            agent: Some(if room.duo.on { "claude" } else { room.recipient() }.into()),
         });
         let slot = self.find_mut(&room_id).expect("room");
         let previous = std::mem::replace(slot, room.clone());
@@ -2029,7 +2040,7 @@ impl Desktop {
                     ui.add_space(7.0);
                     if room.messages.is_empty() {
                         ui.add_space(55.0);
-                        ui.label(RichText::new(trf!("{}에게 작업을 요청하세요", "Ask {} to do something", room.name("claude"))).size(23.0).family(bold()));
+                        ui.label(RichText::new(trf!("{}에게 작업을 요청하세요", "Ask {} to do something", room.name(room.recipient()))).size(23.0).family(bold()));
                         ui.add_space(5.0);
                         ui.label(RichText::new(tr("파일이나 이전 대화는 @로, Claude 명령과 스킬은 /로 찾습니다.", "Use @ for files and past chats, / for Claude commands and skills.")).color(p.muted));
                         if self.auth == "login" || self.auth == "missing" {
@@ -3356,6 +3367,51 @@ mod layout_tests {
             },
             |ctx| app.draw_workspace(ctx),
         )
+    }
+
+    /// 입력창의 받는 사람을 눌러 Codex로 바꾸면 안내 문구와 저장값이 따라 바뀐다.
+    #[test]
+    fn recipient_can_be_switched_to_codex_in_the_input_box() {
+        ocm::lang::set_for_thread(Some(false));
+        let (ctx, mut app) = app_with_long_room();
+        for agent in &mut app.agents {
+            agent.executable.get_or_insert_with(|| PathBuf::from("ocm-test-cli"));
+        }
+        fn find(output: &egui::FullOutput, wanted: &str) -> Option<egui::Rect> {
+            fn walk(shape: &egui::epaint::Shape, wanted: &str, out: &mut Option<egui::Rect>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == wanted => {
+                        *out = Some(text.galley.rect.translate(text.pos.to_vec2()));
+                    }
+                    egui::epaint::Shape::Vec(list) => list.iter().for_each(|shape| walk(shape, wanted, out)),
+                    _ => {}
+                }
+            }
+            let mut out = None;
+            output.shapes.iter().for_each(|clipped| walk(&clipped.shape, wanted, &mut out));
+            out
+        }
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        frame(&ctx, &mut app, 1400.0, Vec::new());
+        let output = frame(&ctx, &mut app, 1400.0, Vec::new());
+        let label = find(&output, "Claude에게").expect("recipient label");
+        assert!(find(&output, "Claude에게 작업을 요청하세요").is_some());
+        frame(&ctx, &mut app, 1400.0, click(label.center()));
+        let output = frame(&ctx, &mut app, 1400.0, Vec::new());
+        let choice = find(&output, "Codex에게").expect("menu choice");
+        frame(&ctx, &mut app, 1400.0, click(choice.center()));
+        frame(&ctx, &mut app, 1400.0, Vec::new());
+        let output = frame(&ctx, &mut app, 1400.0, Vec::new());
+        assert_eq!(app.state.rooms[0].recipient(), "codex");
+        assert!(find(&output, "Codex에게 작업을 요청하세요").is_some());
+        assert!(find(&output, "Codex에게").is_some());
+        ocm::lang::set_for_thread(None);
     }
 
     /// 영어로 켜면 앱이 그리는 글에 한글이 하나도 없어야 한다.

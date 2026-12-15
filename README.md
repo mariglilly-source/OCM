@@ -18,6 +18,8 @@ OCM is a desktop app for Windows and macOS that puts Claude Code and Codex in th
 - [Codex CLI](https://openai.com/codex/) for delegation and joint development
 - Optional: FFmpeg (`ffmpeg`, `ffprobe`, `ffplay`) to preview video and audio
 
+On Windows, give each chat a project folder, not a whole drive such as `E:\`. Codex cannot run commands when the working folder is a drive root.
+
 OCM contains neither CLI. Usage counts against your own Claude and ChatGPT plans.
 
 ## What it does
@@ -57,6 +59,7 @@ To sign in to Claude, open **Settings → Connection settings → Sign in to Cla
 - **Each AI keeps one conversation.** OCM does not create a session or a sub-agent per model. When the task type changes, OCM resumes the same conversation with the model you picked for that type.
 - **Long conversations are moved.** When a conversation passes about 150,000 tokens, or 90,000 when the cache cannot be reused (a different model, or an hour of rest), OCM starts a new one. It hands over the goal, the board and the latest letters.
 - **Images and website copy are the exception.** Each of those tasks runs in a new conversation, and only the result comes back.
+- **You choose who receives your message.** Click the name in the input box to send to Claude or Codex. In joint development the chosen AI starts, and when an AI asks you something, your answer goes back to that AI.
 - **In a normal chat, Claude leads.** It can hand up to four tasks per request to Codex. Each handoff starts a new Codex session.
 - **Finished sessions are put away.** Codex sessions opened for one task are archived in Codex once the result is in the chat, so they leave the Codex app's list. They are not deleted. Claude keeps no record of one-task conversations. Deleting a chat in OCM for good also deletes its Codex sessions.
 - **The CLIs may do more on their own.** Claude Code can start its own sub-agents while it works. OCM's model table does not control those.

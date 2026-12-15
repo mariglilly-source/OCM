@@ -456,6 +456,9 @@ Always end the letter with this block.
                 .into());
             }
         }
+        if let Some(codex) = self.agents.iter().find(|agent| agent.id == "codex") {
+            super::drive_check(codex, &self.room.cwd)?;
+        }
         let limits = Mutex::new(duo.claude_limits.clone());
         let base = usable_path(&self.room.cwd)?.join("orchestra-output");
         fs::create_dir_all(&base)?;
@@ -473,9 +476,13 @@ Always end the letter with this block.
         let goal = self.compiled.prompt.clone();
         let material = std::mem::take(&mut self.compiled.material);
         let earlier = self.earlier();
-        let mut now = agent_id(&setting.first);
+        // 입력창에서 받는 사람을 고르면 그 AI가 먼저 받는다.
+        let chosen = !self.room.recipient.is_empty();
+        let mut now = if chosen { self.room.recipient() } else { agent_id(&setting.first) };
         let mut kind = String::from("plan");
-        now = agent_id(task_rule(&self.tasks, &kind).assign(now));
+        if !chosen {
+            now = agent_id(task_rule(&self.tasks, &kind).assign(now));
+        }
         // 이어 온 대화라도 이번 실행의 규칙과 목표는 한 번씩 알려 준다.
         let mut briefed: Vec<&'static str> = Vec::new();
         let mut letter = String::new();
@@ -658,10 +665,15 @@ Always end the letter with this block.
             let _ = self.tx.send(Event::Stored(Box::new(self.room.clone())));
 
             if next.status == "ask" {
-                self.system(trf!(
+                // 사용자의 답은 물어본 AI가 받는다.
+                self.room.recipient = now.into();
+                let mut message = Message::new("system", trf!(
                     "{}가 사용자의 결정을 기다립니다. 답을 보내면 이어서 진행합니다.", "{} is waiting for your decision. Send an answer to continue.",
                     self.room.name(now)
                 ));
+                message.kind = Some("ask".into());
+                self.add(message);
+                let _ = self.tx.send(Event::Stored(Box::new(self.room.clone())));
                 return Ok(());
             }
             if next.status != "done" {

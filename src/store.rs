@@ -123,6 +123,8 @@ pub struct Room {
     /// 공동 개발에서 계속 이어 쓰는 Codex 대화.
     pub codex_main: Option<String>,
     pub duo: DuoSettings,
+    /// 입력창에서 고른 받는 사람. 비어 있으면 Claude.
+    pub recipient: String,
     /// Claude·Codex 데스크톱 앱에도 이 방의 세션을 보이게 한다.
     pub link: bool,
     /// Claude 앱에 이미 넘긴 Claude 세션.
@@ -285,6 +287,11 @@ pub fn task_rule(rules: &TaskRules, kind: &str) -> TaskRule {
 }
 
 impl Room {
+    /// 입력창의 받는 사람: `claude` 또는 `codex`.
+    pub fn recipient(&self) -> &'static str {
+        if self.recipient == "codex" { "codex" } else { "claude" }
+    }
+
     pub fn new(title: String, cwd: PathBuf) -> Self {
         Self {
             id: id(),
@@ -315,6 +322,11 @@ impl Room {
         next.link = self.link;
         next.linked = self.linked.take();
         next.unread = self.unread;
+        // 받는 사람은 사용자가 고른 대로 두되, AI가 방금 결정을 물었으면 그 AI로 바꾼다.
+        let asked = next.messages.last().filter(|message| message.kind.as_deref() == Some("ask"));
+        if !asked.is_some_and(|message| self.messages.iter().all(|old| old.id != message.id)) {
+            next.recipient = std::mem::take(&mut self.recipient);
+        }
         *self = next;
     }
 
@@ -641,5 +653,26 @@ mod tests {
         };
         assert_eq!(shortcuts.dot(), "https://chatgpt.com/dots");
         assert_eq!(shortcuts.space(), "https://chatgpt.com/space/example");
+    }
+
+    #[test]
+    fn the_chosen_recipient_survives_updates_unless_an_ai_asks() {
+        let mut room = Room::new("방".into(), std::env::temp_dir());
+        assert_eq!(room.recipient(), "claude");
+        let mut next = room.clone();
+        room.recipient = "codex".into();
+        next.messages.push(Message::new("claude", "진행 중"));
+        room.update(next.clone());
+        assert_eq!(room.recipient(), "codex");
+        let mut ask = Message::new("system", "결정을 기다립니다");
+        ask.kind = Some("ask".into());
+        next.messages.push(ask);
+        next.recipient = "claude".into();
+        room.update(next.clone());
+        assert_eq!(room.recipient(), "claude");
+        // 같은 질문이 다시 와도 사용자가 그 뒤에 고른 값은 지킨다.
+        room.recipient = "codex".into();
+        room.update(next);
+        assert_eq!(room.recipient(), "codex");
     }
 }

@@ -630,6 +630,18 @@ fn visible(text: &str) -> &str {
     text
 }
 
+/// Codex의 Windows 격리는 드라이브 맨 위를 작업 폴더로 쓰지 못한다.
+fn drive_check(agent: &Agent, cwd: &Path) -> Result<()> {
+    if agent.id == "codex" && cfg!(windows) && crate::is_drive_root(cwd) {
+        return Err(trf!(
+            "작업 폴더가 드라이브 전체({})라 Codex가 Windows 격리 안에서 명령을 실행할 수 없습니다. 채팅방 설정에서 프로젝트 폴더를 작업 폴더로 골라 주세요.", "The working folder is a whole drive ({}), so Codex cannot run commands inside the Windows sandbox. Choose the project folder as the working folder in the chat settings.",
+            cwd.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn invoke(
     agent: &Agent,
     prompt: &str,
@@ -639,6 +651,7 @@ fn invoke(
     if options.stop.load(Ordering::Acquire) {
         return Err(tr("작업이 중지되었습니다.", "Work stopped.").into());
     }
+    drive_check(agent, options.cwd)?;
     STEPS.with_borrow_mut(Vec::clear);
     CONTEXT.set(None);
     let mut process = command(agent)?;
@@ -1438,6 +1451,96 @@ impl Job {
             )
         })
     }
+    /// 사용자가 Codex를 받는 사람으로 골랐을 때. 이 방의 Codex 대화를 이어 쓴다.
+    fn live_codex(&mut self) -> Result<()> {
+        let codex = self
+            .agents
+            .iter()
+            .find(|agent| agent.id == "codex" && agent.executable.is_some())
+            .cloned()
+            .ok_or(tr("Codex CLI를 연결해 주세요.", "Connect the Codex CLI first."))?;
+        // 결과 폴더를 만들기 전에 Codex가 일할 수 있는 폴더인지 본다.
+        drive_check(&codex, &self.room.cwd)?;
+        self.step("codex", tr("요청 살펴보는 중", "Looking at the request"));
+        let output = output_dir(&self.room)?;
+        let mut prompt = trf!(
+            "OCM 채팅방에서 사용자가 당신({})에게 직접 보낸 요청입니다. 사용자가 쓰는 언어로 답하세요. 결과 파일은 {output:?}에 저장하세요. 파일과 폴더는 Markdown 링크나 백틱 경로로, 웹 페이지는 전체 주소로 적으세요.\n\n", "This request was sent to you ({}) directly in an OCM chat. Reply in the user's language. Save result files in {output:?}. Give files and folders as Markdown links or paths in backticks, and web pages as full addresses.\n\n",
+            self.room.name("codex")
+        );
+        if self.room.codex_main.is_none()
+            && let Some(earlier) = self.earlier()
+        {
+            prompt.push_str(&shorten(&earlier, 50_000));
+            prompt.push_str("\n\n");
+        }
+        for text in &self.compiled.material {
+            prompt.push_str(&trf!("참고 자료\n{}\n\n", "Reference material\n{}\n\n", shorten(text, 50_000)));
+        }
+        prompt.push_str(&trf!("사용자의 요청\n{}", "The user's request\n{}", self.compiled.prompt));
+        let images: Vec<_> = self
+            .room
+            .files
+            .iter()
+            .filter(|file| file.message_id == self.user_id && media::kind(&file.path) == Kind::Image)
+            .map(|file| file.path.clone())
+            .collect();
+        let started = std::cell::Cell::new(None);
+        let response = invoke(
+            &codex,
+            &prompt,
+            Invocation {
+                cwd: &self.room.cwd,
+                title: &self.room.title,
+                stop: &self.stop,
+                instruction: None,
+                resume: self.room.codex_main.as_deref(),
+                session_id: None,
+                uuid: None,
+                material: &[],
+                images: &images,
+                started: Some(&started),
+                models: &self.room.models.clone(),
+                allow: &[],
+                limits: None,
+                once: false,
+                compact: None,
+            },
+            &self.tx,
+        );
+        let session = response
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.session.clone())
+            .or_else(|| started.take())
+            .filter(|id| store::is_id(id));
+        if let Some(id) = session {
+            if !self.room.codex_sessions.contains(&id) {
+                self.room.codex_sessions.push(id.clone());
+                let _ = codex_rename(&codex, &id, &codex_title(&self.room.title, ""));
+            }
+            self.room.codex_main = Some(id);
+        }
+        let answer = match response {
+            Ok(answer) => answer,
+            Err(error) => {
+                let _ = fs::remove_dir(&output);
+                return Err(error);
+            }
+        };
+        let message = Message::new(
+            "codex",
+            if answer.text.trim().is_empty() {
+                tr("결과 파일을 만들었습니다.", "Created the result files.")
+            } else {
+                answer.text.trim()
+            },
+        );
+        let id = self.add(message);
+        publish(&mut self.room, &output, &id, None)?;
+        let _ = fs::remove_dir(&output);
+        Ok(())
+    }
+
     fn live(&mut self) -> Result<()> {
         let claude = self
             .agents
@@ -1708,6 +1811,8 @@ impl Job {
             self.open_sessions()
         } else if self.duo.is_some() {
             self.run_duo()
+        } else if self.room.recipient() == "codex" {
+            self.live_codex()
         } else {
             self.live()
         };
@@ -1937,6 +2042,96 @@ mod tests {
                 found.map(|item| item.latest)
             );
         }
+    }
+
+    fn job_for(room: Room, agents: Vec<Agent>, text: &str) -> (Job, mpsc::Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        let mut room = room;
+        let user = Message::new("user", text);
+        let user_id = user.id.clone();
+        room.messages.push(user);
+        let job = Job {
+            room,
+            agents,
+            compiled: Compiled { prompt: text.into(), refs: Vec::new(), material: Vec::new() },
+            id: store::id(),
+            user_id,
+            prompt_dir: std::env::temp_dir(),
+            stop: Arc::new(AtomicBool::new(false)),
+            tx,
+            tasks: Default::default(),
+            duo: None,
+            setup: false,
+        };
+        (job, rx)
+    }
+
+    fn codex_agent(executable: PathBuf) -> Agent {
+        Agent {
+            id: "codex".into(),
+            name: "Codex".into(),
+            role: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            executable: Some(executable),
+        }
+    }
+
+    /// 드라이브 전체가 작업 폴더면 Codex를 부르지 않고 바로 이유를 알린다.
+    #[test]
+    #[cfg(windows)]
+    fn codex_is_not_started_on_a_whole_drive() {
+        crate::lang::set_for_thread(Some(false));
+        let drive = PathBuf::from(r"C:\");
+        // 실행 파일이 없어도 그 전에 멈추므로 아무것도 실행되지 않는다.
+        let mut room = Room::new("방".into(), drive.clone());
+        room.recipient = "codex".into();
+        let (job, rx) = job_for(room, vec![codex_agent(PathBuf::from(r"C:\없는\codex.exe"))], "안녕");
+        job.execute();
+        let room = rx.into_iter().find_map(|event| match event {
+            Event::Done(room) => Some(room),
+            _ => None,
+        }).expect("no result");
+        let last = room.messages.last().unwrap();
+        assert_eq!(last.kind.as_deref(), Some("failure"));
+        assert!(last.text.contains("드라이브 전체"), "{}", last.text);
+        assert!(room.codex_main.is_none());
+    }
+
+    /// 받는 사람을 Codex로 고르면 Codex가 직접 답하고, 다음 요청은 같은 대화를 잇는다.
+    #[test]
+    #[ignore]
+    fn real_codex_takes_a_request_directly() {
+        crate::lang::set_for_thread(Some(false));
+        let executable = PathBuf::from(std::env::var("OCM_CODEX_EXE").expect("OCM_CODEX_EXE"));
+        let folder = std::env::temp_dir().join(format!("ocm-codex-{}", store::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut room = Room::new("받는 사람 시험".into(), usable_path(&folder).unwrap());
+        room.recipient = "codex".into();
+        room.models.codex_model = Some("gpt-5.6-luna".into());
+        room.models.codex_effort = Some("low".into());
+        let mut thread = None;
+        for (text, expect) in [("숫자 7을 기억하고 '알았다'고만 답하세요.", "알았"), ("아까 기억한 숫자만 답하세요.", "7")] {
+            let (job, rx) = job_for(room.clone(), vec![codex_agent(executable.clone())], text);
+            job.execute();
+            let done = rx.into_iter().find_map(|event| match event {
+                Event::Done(room) => Some(room),
+                _ => None,
+            });
+            room = *done.unwrap();
+            let last = room.messages.last().unwrap();
+            println!("{}: {}", last.from, last.text);
+            assert_eq!(last.from, "codex");
+            assert!(last.text.contains(expect));
+            assert!(room.codex_main.is_some());
+            if let Some(first) = &thread {
+                assert_eq!(room.codex_main.as_ref(), Some(first));
+            }
+            thread = room.codex_main.clone();
+        }
+        let id = thread.unwrap();
+        codex_sessions(&codex_agent(executable), &[id], "archive");
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

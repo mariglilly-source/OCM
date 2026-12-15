@@ -51,6 +51,11 @@ pub fn usable_path(path: &Path) -> io::Result<std::path::PathBuf> {
     Ok(text.strip_prefix(r"\\?\").map(Into::into).unwrap_or(full))
 }
 
+/// 드라이브나 디스크의 맨 위 폴더인지. Codex의 Windows 격리는 이런 폴더를 작업 폴더로 쓰지 못한다.
+pub fn is_drive_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
 pub fn shorten(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
