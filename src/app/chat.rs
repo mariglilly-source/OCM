@@ -593,16 +593,23 @@ impl Desktop {
         }
         for (slot, ((_, target), rects)) in links.iter().zip(boxes).enumerate() {
             for (part, rect) in rects.into_iter().enumerate() {
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 let hit = ui.interact(rect, response.id.with(("link", slot, part)), egui::Sense::click());
                 if let Target::Local(path) = target {
                     self.file_actions(ui.ctx(), &hit, path);
                 }
-                let hint = match target {
-                    Target::Web(_) => tr("누르면 브라우저에서 엽니다", "Click to open in the browser"),
-                    Target::Local(path) if path.is_dir() => tr("누르면 폴더를 엽니다", "Click to open the folder"),
-                    Target::Local(_) => tr("누르면 오른쪽에서 미리봅니다", "Click to preview on the right"),
+                let hit = if hit.hovered() {
+                    let hint = match target {
+                        Target::Web(_) => tr("누르면 브라우저에서 엽니다", "Click to open in the browser"),
+                        Target::Local(path) if self.path_kind(path) == Some(true) => tr("누르면 폴더를 엽니다", "Click to open the folder"),
+                        Target::Local(_) => tr("누르면 오른쪽에서 미리봅니다", "Click to preview on the right"),
+                    };
+                    hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{hint}", target.address()))
+                } else {
+                    hit
                 };
-                let hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\n{hint}", target.address()));
                 if hit.clicked() {
                     match target {
                         Target::Local(path) if path.is_file() => self.open_preview(ui.ctx(), path),
@@ -663,7 +670,7 @@ impl Desktop {
 
     /// 파일을 나타내는 곳에 공통으로 붙이는 동작: 끌어서 첨부하기와 오른쪽 클릭 메뉴.
     pub(super) fn file_actions(&mut self, ctx: &Context, response: &egui::Response, path: &Path) {
-        if !path.is_file() {
+        if self.path_kind(path) != Some(false) {
             return;
         }
         response.dnd_set_drag_payload(path.to_owned());

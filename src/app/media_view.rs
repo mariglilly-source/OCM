@@ -286,12 +286,16 @@ impl Desktop {
         if !ui.is_rect_visible(rect) {
             return;
         }
+        // 그릴 때마다 디스크를 묻지 않도록 기억해 둔 값을 쓴다. 누를 때는 다시 확인한다.
         let file_path = match (output, &link.target) {
-            (Some(file), _) => file.open_path().ok(),
+            (Some(file), _) => (self.path_kind(&file.path) == Some(false)).then(|| file.path.clone()),
             (None, Target::Local(path)) => Some(path.clone()),
             _ => None,
         };
-        let folder = file_path.as_ref().is_some_and(|path| path.is_dir());
+        let folder = match &file_path {
+            Some(path) => self.path_kind(path) == Some(true),
+            None => false,
+        };
         let pointer = ui.rect_contains_pointer(rect);
         let painter = ui.painter().clone();
         painter.rect(

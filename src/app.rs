@@ -386,6 +386,10 @@ pub struct Desktop {
     previews: HashMap<Target, PreviewImage>,
     preview_jobs: Vec<(Target, Receiver<Result<Vec<(image::RgbaImage, u32)>>>)>,
     viewer: viewer::Viewer,
+    /// 다른 방의 미리보기 탭. 방을 옮기면 그 방의 탭으로 바꿔 끼운다.
+    viewers: HashMap<String, viewer::Viewer>,
+    /// 파일·폴더가 있는지 잠깐 기억한다. 화면을 그릴 때마다 디스크를 묻지 않으려고.
+    path_kinds: HashMap<PathBuf, (Instant, Option<bool>)>,
     /// 로딩 화면이 끝나는 때와 그 배경 그림.
     splash: Option<(Instant, egui::TextureHandle)>,
     visible_room: Option<Arc<Room>>,
@@ -472,6 +476,8 @@ impl Desktop {
             previews: HashMap::new(),
             preview_jobs: Vec::new(),
             viewer: viewer::Viewer::default(),
+            viewers: HashMap::new(),
+            path_kinds: HashMap::new(),
             splash: (!cfg!(test) && std::env::var_os("OCM_NO_SPLASH").is_none())
                 .then(|| (Instant::now(), ocm::brand::sky(ctx, 832, 472))),
             visible_room: None,
@@ -610,6 +616,20 @@ impl Desktop {
             true
         }
     }
+    /// 폴더면 Some(true), 파일이면 Some(false), 없으면 None. 몇 초 동안 기억한다.
+    fn path_kind(&mut self, path: &Path) -> Option<bool> {
+        if let Some((when, kind)) = self.path_kinds.get(path) {
+            if when.elapsed() < Duration::from_secs(5) {
+                return *kind;
+            }
+        }
+        if self.path_kinds.len() > 4_000 {
+            self.path_kinds.clear();
+        }
+        let kind = fs::metadata(path).ok().map(|meta| meta.is_dir());
+        self.path_kinds.insert(path.to_owned(), (Instant::now(), kind));
+        kind
+    }
     fn select(&mut self, id: String) {
         if self.state.selected_room.as_deref() == Some(&id) {
             if navigation::reveal(&mut self.state, &id) {
@@ -617,13 +637,20 @@ impl Desktop {
             }
             return;
         }
+        let mut viewer = std::mem::take(&mut self.viewer);
+        viewer.quiet_except(None);
         if let Some(previous) = self.state.selected_room.take() {
             self.drafts
-                .insert(previous, std::mem::take(&mut self.draft));
+                .insert(previous.clone(), std::mem::take(&mut self.draft));
+            self.viewers.insert(previous, viewer);
         }
+        self.viewer = self.viewers.remove(&id).unwrap_or_default();
         self.draft = self.drafts.remove(&id).unwrap_or_default();
         self.history = PAGE;
-        self.links.clear();
+        // 본문의 링크는 메시지마다 한 번만 찾는다. 방을 오갈 때마다 다시 찾으면 디스크를 많이 읽는다.
+        if self.links.len() > 4_000 {
+            self.links.clear();
+        }
         navigation::reveal(&mut self.state, &id);
         if let Some(room) = self.find_mut(&id) {
             room.unread = false;
@@ -2334,7 +2361,8 @@ impl Desktop {
                             });
                         }
                         if !steps.is_empty() {
-                            self.steps_row(ui, p, "live", &steps, &room.cwd);
+                            // 여러 방이 동시에 일하므로 방마다 따로 기억한다.
+                            self.steps_row(ui, p, &format!("live-{}", room.id), &steps, &room.cwd);
                         } else {
                             ui.add_space(4.0);
                         }

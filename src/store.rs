@@ -542,9 +542,12 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", id()));
     let result = (|| -> Result<()> {
-        let mut file = File::create(&temp)?;
+        // 버퍼 없이 쓰면 글자 몇 개마다 디스크에 쓰여 20MB 기록이 5초나 걸렸다(방을 옮길 때마다 멈춤).
+        let mut file = std::io::BufWriter::with_capacity(1 << 20, File::create(&temp)?);
         serde_json::to_writer_pretty(&mut file, value)?;
         file.write_all(b"\n")?;
+        file.flush()?;
+        let file = file.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
         drop(file);
         for attempt in 0..5 {

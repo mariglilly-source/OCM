@@ -713,6 +713,26 @@ mod tests {
     }
 
     #[test]
+    fn each_chat_keeps_its_own_preview_tabs() {
+        let (ctx, mut app) = super::super::layout_tests::app_with_long_room();
+        let first = app.room().unwrap().id.clone();
+        let other = Room::new("다른 방".into(), std::env::temp_dir());
+        let second = other.id.clone();
+        app.state.rooms.push(other);
+        let folder = std::env::temp_dir().join(format!("ocm-own-tabs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("note.txt");
+        fs::write(&file, "내용").unwrap();
+        app.open_preview(&ctx, &file);
+        assert_eq!(app.viewer.tabs.len(), 1);
+        app.select(second);
+        assert!(app.viewer.tabs.is_empty() && app.viewer.active.is_none());
+        app.select(first);
+        assert_eq!(app.viewer.tabs.len(), 1);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn preview_tabs_stop_at_ten_and_close_one_by_one() {
         let (ctx, mut app) = super::super::layout_tests::app_with_long_room();
         let folder = std::env::temp_dir().join(format!("ocm-tabs-{}", uuid::Uuid::new_v4()));
